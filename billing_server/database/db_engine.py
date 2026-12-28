@@ -170,8 +170,8 @@ def _migrate_transactions_table_if_needed():
             return
 
         conn.execute("PRAGMA foreign_keys = OFF;")
-        conn.execute("BEGIN IMMEDIATE;")
         try:
+            conn.execute("BEGIN IMMEDIATE;")
             cur.execute("DROP TABLE IF EXISTS _transactions_new;")
             cur.execute("""
                 CREATE TABLE _transactions_new (
@@ -229,7 +229,11 @@ def _migrate_transactions_table_if_needed():
             cur.execute("CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date);")
             conn.execute("COMMIT;")
         except Exception:
-            conn.execute("ROLLBACK;")
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
             raise
         finally:
             conn.execute("PRAGMA foreign_keys = ON;")

@@ -8,21 +8,7 @@ echo =================================================================
 echo.
 
 echo [Step 1/4] Checking active database path and creating safety backup...
-python -c "
-import os, sys
-sys.path.insert(0, '.')
-from config.app_config import DB_PATH
-from security.backup_engine import create_system_backup
-print('  [*] Active DB_PATH:', DB_PATH)
-if not os.path.exists(DB_PATH):
-    print('  [*] No existing database found. Fresh installation.')
-    sys.exit(0)
-res = create_system_backup('PRE_UPDATE_AUTO')
-if not res.get('success'):
-    print('  [ERROR] Pre-update backup FAILED:', res.get('error'))
-    sys.exit(1)
-print('  [OK] Pre-update backup created:', res['filename'])
-"
+python -c "import os, sys; sys.path.insert(0, '.'); from config.app_config import DB_PATH; from security.backup_engine import create_system_backup; print('  [*] Active DB_PATH:', DB_PATH); sys.exit(0) if not os.path.exists(DB_PATH) else None; res = create_system_backup('PRE_UPDATE_AUTO'); print('  [OK] Pre-update backup created:', res['filename']) if res.get('success') else (print('  [ERROR] Pre-update backup FAILED:', res.get('error')), sys.exit(1))"
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ERROR] Pre-update safety backup failed. Update ABORTED to protect your data.
@@ -32,13 +18,7 @@ if %ERRORLEVEL% NEQ 0 (
 
 echo.
 echo [Step 2/4] Verifying database schema and auto-migrating tables...
-python -c "
-import sys
-sys.path.insert(0, '.')
-from database.db_engine import init_database
-init_database()
-print('  [OK] Database schema verified and up-to-date.')
-"
+python -c "import sys; sys.path.insert(0, '.'); from database.db_engine import init_database; init_database(); print('  [OK] Database schema verified and up-to-date.')"
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ERROR] Schema migration failed. Restore from your pre-update backup.
@@ -58,16 +38,7 @@ if %ERRORLEVEL% NEQ 0 (
 
 echo.
 echo [Step 4/4] Verifying database and SHA-256 audit chain integrity...
-python -c "
-import sys
-sys.path.insert(0, '.')
-from security.backup_engine import verify_database_and_audit_integrity
-ig = verify_database_and_audit_integrity()
-if not ig.get('healthy'):
-    print('  [WARNING] Integrity warnings:', ig.get('tamper_warnings'))
-    sys.exit(1)
-print('  [OK] SQLite integrity OK; verified', ig.get('audit_records_verified'), 'audit block(s).')
-"
+python -c "import sys; sys.path.insert(0, '.'); from security.backup_engine import verify_database_and_audit_integrity; ig = verify_database_and_audit_integrity(); print('  [OK] SQLite integrity OK; verified', ig.get('audit_records_verified'), 'audit block(s).') if ig.get('healthy') else (print('  [WARNING] Integrity warnings:', ig.get('tamper_warnings')), sys.exit(1))"
 if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ERROR] Integrity verification reported issues. Please review before starting server.

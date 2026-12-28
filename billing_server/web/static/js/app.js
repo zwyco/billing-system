@@ -411,6 +411,9 @@ async function confirmApplySmartDiff() {
 
     if (res && res.success) {
         closeSmartExcelModal();
+        if (res.errors && res.errors.length > 0) {
+            alert(`Applied with warnings (${res.errors.length} row(s) skipped):\n` + res.errors.slice(0, 5).join("\n"));
+        }
         if (typeof onDiffAppliedCallback === "function") {
             onDiffAppliedCallback(res);
         } else {
@@ -766,7 +769,10 @@ async function loadLedger(reset = false) {
     const incVoid = document.getElementById("ledger-voided") && document.getElementById("ledger-voided").checked ? "1" : "0";
 
     const res = await apiRequest(`/api/ledger?q=${encodeURIComponent(q)}&service=${encodeURIComponent(srv)}&firm=${encodeURIComponent(firm)}&type=${encodeURIComponent(type)}&start=${startD}&end=${endD}&voided=${incVoid}&limit=${LEDGER_LIMIT}&offset=${curLedgerOffset}`);
-    if (!res || !res.rows) return;
+    if (!res || !res.success || !res.rows) {
+        body.innerHTML = `<tr><td colspan='11' class='text-center' style='color:var(--danger);'>❌ ${escapeHtml(res && res.error ? res.error : "Failed to load ledger.")}</td></tr>`;
+        return;
+    }
     currentLedgerRows = res.rows;
     currentLedgerTotal = Number(res.total || 0);
     updateLedgerPagerButtons();
@@ -827,7 +833,11 @@ async function loadBossAgedDebtors() {
     body.innerHTML = "<tr><td colspan='9' class='text-center'>Calculating FIFO aging...</td></tr>";
     const dVal = document.getElementById("boss-date") ? document.getElementById("boss-date").value : "";
     const res = await apiRequest(`/api/reports/aged-debtors?date=${encodeURIComponent(dVal)}`);
-    if (!res || !res.rows || res.rows.length === 0) {
+    if (!res || !res.success) {
+        body.innerHTML = `<tr><td colspan='9' class='text-center' style='color:var(--danger);'>❌ ${escapeHtml(res && res.error ? res.error : "Failed to load aged debtors report.")}</td></tr>`;
+        return;
+    }
+    if (!res.rows || res.rows.length === 0) {
         body.innerHTML = "<tr><td colspan='9' class='text-center text-muted'>No outstanding balances.</td></tr>";
         return;
     }
@@ -865,7 +875,11 @@ async function loadBankRecon() {
     const s = document.getElementById("recon-start") ? document.getElementById("recon-start").value : "";
     const e = document.getElementById("recon-end") ? document.getElementById("recon-end").value : "";
     const res = await apiRequest(`/api/reports/bank-recon?start=${s}&end=${e}`);
-    if (!res || !res.rows || res.rows.length === 0) {
+    if (!res || !res.success) {
+        body.innerHTML = `<tr><td colspan='4' class='text-center' style='color:var(--danger);'>❌ ${escapeHtml(res && res.error ? res.error : "Failed to load bank reconciliation report.")}</td></tr>`;
+        return;
+    }
+    if (!res.rows || res.rows.length === 0) {
         body.innerHTML = "<tr><td colspan='4' class='text-center text-muted'>No collections recorded.</td></tr>";
         return;
     }
@@ -896,21 +910,36 @@ async function triggerBatchStatements() {
     const asAt = document.getElementById("batch-date") ? document.getElementById("batch-date").value : "";
     const firms = Array.from(document.querySelectorAll("input[name='batch-firm']:checked")).map(cb => cb.value);
 
-    const res = await fetch("/api/statements/batch", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ client_codes: codes, as_at_date: asAt, firms: firms })
-    });
-    if (res.ok) {
-        const blob = await res.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url; a.download = `Batch_Statements_${asAt}.zip`;
-        document.body.appendChild(a); a.click(); a.remove();
-    } else {
-        alert("Batch export failed (check permission).");
+    try {
+        const res = await fetch("/api/statements/batch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ client_codes: codes, as_at_date: asAt, firms: firms })
+        });
+        if (res.status === 401) {
+            window.location.href = "/login";
+            return;
+        }
+        if (res.ok) {
+            const blob = await res.blob();
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url; a.download = `Batch_Statements_${asAt}.zip`;
+            document.body.appendChild(a); a.click(); a.remove();
+            window.URL.revokeObjectURL(url);
+        } else {
+            let errMsg = "Batch export failed (check permission).";
+            try {
+                const errJson = await res.json();
+                if (errJson && errJson.error) errMsg = errJson.error;
+            } catch (e) {}
+            alert(`Error: ${errMsg}`);
+        }
+    } catch (err) {
+        alert(`Network error during batch export: ${err.message}`);
+    } finally {
+        if (btn) btn.disabled = false;
     }
-    if (btn) btn.disabled = false;
 }
 
 async function doLogout() {

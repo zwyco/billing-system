@@ -298,9 +298,10 @@ def generate_batch_statements_zip(client_codes: List[str], as_at_date_str: str,
         except Exception: pass
 
 
-def export_boss_aged_debtors_excel(as_at_date_str: Optional[str] = None) -> str:
+def export_boss_aged_debtors_excel(as_at_date_str: Optional[str] = None,
+                                   allowed_services: Optional[List[str]] = None) -> str:
     as_at = parse_date(as_at_date_str) if as_at_date_str else ClockGuardian.get_server_date()
-    rows = ReportRepository.get_full_aged_debtors_report(as_at.strftime("%Y-%m-%d"))
+    rows = ReportRepository.get_full_aged_debtors_report(as_at.strftime("%Y-%m-%d"), allowed_services=allowed_services)
 
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -357,8 +358,9 @@ def export_boss_aged_debtors_excel(as_at_date_str: Optional[str] = None) -> str:
     return out_path
 
 
-def export_bank_reconciliation_excel(start_date: str = "", end_date: str = "") -> str:
-    rows = ReportRepository.get_bank_reconciliation_report(start_date=start_date, end_date=end_date)
+def export_bank_reconciliation_excel(start_date: str = "", end_date: str = "",
+                                     allowed_services: Optional[List[str]] = None) -> str:
+    rows = ReportRepository.get_bank_reconciliation_report(start_date=start_date, end_date=end_date, allowed_services=allowed_services)
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "BANK RECONCILIATION"
@@ -472,9 +474,9 @@ def export_master_ledger_excel(search: str = "", service_code: str = "", firm_co
     return out_path
 
 
-def export_client_master_excel() -> str:
+def export_client_master_excel(allowed_services: Optional[List[str]] = None) -> str:
     """Round-trip editable Live Client Master export (includes all Custom Client Columns + Banks!)."""
-    clients = ClientRepository.get_all(limit=None)
+    clients = ClientRepository.get_all(limit=None, allowed_services=allowed_services)
     custom_cols = ClientCustomColumnRepository.get_all(include_inactive=False)
     companies = CompanyRepository.get_map()
     live_banks = BankRepository.get_all(include_inactive=False) or DEFAULT_BANKS

@@ -84,16 +84,21 @@
             const errDiv = document.getElementById("error-msg");
             errDiv.style.display = "none";
 
-            const res = await fetch("/api/login", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ username: u, password: p })
-            });
-            const data = await res.json();
-            if (data.success) {
-                window.location.href = "/dashboard";
-            } else {
-                errDiv.innerText = data.error || "Invalid Username/Staff ID or PIN.";
+            try {
+                const res = await fetch("/api/login", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ username: u, password: p })
+                });
+                const data = await res.json();
+                if (data.success) {
+                    window.location.href = "/dashboard";
+                } else {
+                    errDiv.innerText = data.error || "Invalid Username/Staff ID or PIN.";
+                    errDiv.style.display = "block";
+                }
+            } catch (err) {
+                errDiv.innerText = "Unable to connect to Billing Desk server. Please try again.";
                 errDiv.style.display = "block";
             }
         }

@@ -582,6 +582,10 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
                 clean_ref = ref_val.replace("#DELETE", "").replace("[DELETE]", "").replace("#VOID", "").strip()
                 ex_tx = TransactionRepository.get_by_ref(clean_ref) if clean_ref else None
                 if ex_tx and not ex_tx.get("is_voided"):
+                    ex_svc = str(ex_tx.get("service_code") or "").upper()
+                    if allowed_services is not None and "ALL" not in allowed_services and ex_svc not in allowed_services:
+                        warnings.append(f"Row {r} ({clean_ref}): Skipped — no folder access to this transaction's department.")
+                        continue
                     seen_refs_in_upload.add(ex_tx["ref_no"].upper())
                     changes.append({
                         "change_id": f"txchg_{cid_seq}",
@@ -708,6 +712,10 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
 
             ex_tx = TransactionRepository.get_by_ref(final_ref)
             if ex_tx:
+                ex_svc = str(ex_tx.get("service_code") or "").upper()
+                if allowed_services is not None and "ALL" not in allowed_services and ex_svc not in allowed_services:
+                    warnings.append(f"Row {r} ({final_ref}): Skipped — reference belongs to a restricted department.")
+                    continue
                 rec_payload["existing_id"] = ex_tx["id"]
                 diffs = []
                 pairs = [
@@ -856,6 +864,10 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
                 prev = TransactionRepository.get_by_ref(rec["ref_no"], conn=conn)
                 if not prev:
                     continue
+                prev_svc = str(prev.get("service_code") or "").upper()
+                if allowed_services is not None and "ALL" not in allowed_services and prev_svc not in allowed_services:
+                    skipped_perm += 1
+                    continue
                 is_own = (prev.get("created_by") or "").lower() == username.lower()
                 if not (can_edit_any or (can_edit_own and is_own)):
                     skipped_perm += 1
@@ -886,7 +898,8 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
                     firm_code=rec["firm_code"], service_code=svc, tx_type=rec["tx_type"],
                     ref_no=rec["ref_no"], particular=rec.get("particular", ""),
                     dr=rec["dr"], cr=rec["cr"], bank_account=rec.get("bank_account", ""),
-                    remark=rec.get("remark", ""), updated_by=username, conn=conn
+                    remark=rec.get("remark", ""), updated_by=username,
+                    restore_voided=bool(prev.get("is_voided")), conn=conn
                 )
                 edited_cnt += 1
 
@@ -896,6 +909,10 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
                     continue
                 prev = TransactionRepository.get_by_id(rec["id"], conn=conn)
                 if prev:
+                    prev_svc = str(prev.get("service_code") or "").upper()
+                    if allowed_services is not None and "ALL" not in allowed_services and prev_svc not in allowed_services:
+                        skipped_perm += 1
+                        continue
                     previous_rows.append(prev)
                     TransactionRepository.void_or_delete_transaction(
                         prev["id"], username, reason=f"Excel Sync ({filename})", conn=conn

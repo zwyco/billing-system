@@ -61,9 +61,9 @@ def _validate_tx_amounts(dr: Any, cr: Any) -> Tuple[float, float]:
 
 class SystemSettingsRepository:
     @staticmethod
-    def get(key: str, default: str = "") -> str:
-        with get_db() as conn:
-            cur = conn.cursor()
+    def get(key: str, default: str = "", conn: Optional[sqlite3.Connection] = None) -> str:
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT value FROM system_settings WHERE key = ?", (key,))
             row = cur.fetchone()
             return row["value"] if row else default
@@ -463,23 +463,38 @@ class ClientRepository:
             return row[0] if row else 0
 
     @staticmethod
-    def get_all(search: Optional[str] = None, limit: Optional[int] = 2000, include_inactive: bool = False) -> List[Dict[str, Any]]:
+    def get_all(search: Optional[str] = None, limit: Optional[int] = 2000, include_inactive: bool = False,
+                allowed_services: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         with get_db() as conn:
             cur = conn.cursor()
             active_clause = "1=1" if include_inactive else "c.is_active = 1"
             limit_sql = " LIMIT ?" if (limit is not None and int(limit) > 0) else ""
+
+            tx_scope_sql = "COALESCE(t.is_voided, 0) = 0"
+            tx_scope_params: List[Any] = []
+            if allowed_services is not None and "ALL" not in allowed_services:
+                if len(allowed_services) == 0:
+                    tx_scope_sql = "0=1"
+                else:
+                    placeholders = ",".join(["?"] * len(allowed_services))
+                    tx_scope_sql = f"COALESCE(t.is_voided, 0) = 0 AND UPPER(t.service_code) IN ({placeholders})"
+                    tx_scope_params = [s.upper() for s in allowed_services]
+
+            # Repeats once for each CASE expression (total_dr, total_cr, balance dr, balance cr, tx_count)
+            case_params = tx_scope_params * 5
+
             if search:
                 pattern = f"%{search.strip()}%"
-                params: List[Any] = [pattern, pattern, pattern, pattern, pattern]
+                params: List[Any] = case_params + [pattern, pattern, pattern, pattern, pattern]
                 if limit_sql:
                     params.append(int(limit))
                 cur.execute(f"""
                     SELECT c.*, 
-                           COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.dr ELSE 0 END), 0.0) as total_dr,
-                           COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.cr ELSE 0 END), 0.0) as total_cr,
-                           (COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.dr ELSE 0 END), 0.0) -
-                            COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.cr ELSE 0 END), 0.0)) as current_balance,
-                           SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 AND t.id IS NOT NULL THEN 1 ELSE 0 END) as tx_count
+                           COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.dr ELSE 0 END), 0.0) as total_dr,
+                           COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.cr ELSE 0 END), 0.0) as total_cr,
+                           (COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.dr ELSE 0 END), 0.0) -
+                            COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.cr ELSE 0 END), 0.0)) as current_balance,
+                           SUM(CASE WHEN {tx_scope_sql} AND t.id IS NOT NULL THEN 1 ELSE 0 END) as tx_count
                     FROM clients c
                     LEFT JOIN transactions t ON c.id = t.client_id
                     WHERE {active_clause}
@@ -488,14 +503,14 @@ class ClientRepository:
                     ORDER BY c.client_code ASC{limit_sql}
                 """, params)
             else:
-                params = [int(limit)] if limit_sql else []
+                params = case_params + ([int(limit)] if limit_sql else [])
                 cur.execute(f"""
                     SELECT c.*, 
-                           COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.dr ELSE 0 END), 0.0) as total_dr,
-                           COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.cr ELSE 0 END), 0.0) as total_cr,
-                           (COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.dr ELSE 0 END), 0.0) -
-                            COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.cr ELSE 0 END), 0.0)) as current_balance,
-                           SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 AND t.id IS NOT NULL THEN 1 ELSE 0 END) as tx_count
+                           COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.dr ELSE 0 END), 0.0) as total_dr,
+                           COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.cr ELSE 0 END), 0.0) as total_cr,
+                           (COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.dr ELSE 0 END), 0.0) -
+                            COALESCE(SUM(CASE WHEN {tx_scope_sql} THEN t.cr ELSE 0 END), 0.0)) as current_balance,
+                           SUM(CASE WHEN {tx_scope_sql} AND t.id IS NOT NULL THEN 1 ELSE 0 END) as tx_count
                     FROM clients c
                     LEFT JOIN transactions t ON c.id = t.client_id
                     WHERE {active_clause}
@@ -735,6 +750,7 @@ class TransactionRepository:
                            service_code: str, tx_type: str, ref_no: str,
                            particular: str, dr: float, cr: float,
                            bank_account: str, remark: str, updated_by: str,
+                           restore_voided: bool = False,
                            conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
         ref_clean = (ref_no or "").strip()
@@ -771,12 +787,13 @@ class TransactionRepository:
             if cur.fetchone():
                 raise ValueError(f"Reference No '{ref_clean}' is already used by another transaction.")
 
-            cur.execute("""
+            void_clause = ", is_voided = 0, void_reason = ''" if restore_voided else ""
+            cur.execute(f"""
                 UPDATE transactions
                 SET client_id = ?, client_code = ?, company_name = ?, tx_date = ?,
                     firm_code = ?, service_code = ?, tx_type = ?, ref_no = ?,
                     particular = ?, dr = ?, cr = ?, bank_account = ?, remark = ?,
-                    updated_by = ?, updated_at = ?
+                    updated_by = ?, updated_at = ?{void_clause}
                 WHERE id = ?
             """, (
                 c_row["id"], c_row["client_code"], c_row["company_name"], norm_date,
@@ -790,9 +807,9 @@ class TransactionRepository:
     def void_or_delete_transaction(tx_id: int, username: str, reason: str = "", force_hard_delete: bool = False,
                                    conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
-        mode = SystemSettingsRepository.get("tx_delete_mode", "soft_void")
-        hard = force_hard_delete or (mode == "hard_delete")
         with _use_conn(conn) as db_conn:
+            mode = SystemSettingsRepository.get("tx_delete_mode", "soft_void", conn=db_conn)
+            hard = force_hard_delete or (mode == "hard_delete")
             cur = db_conn.cursor()
             cur.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),))
             tx = cur.fetchone()
@@ -960,38 +977,48 @@ class TransactionRepository:
             return f"{pfx}{eff_ym}{next_ser:02d}" if ref_mode == "YYYYMM_2" else f"{pfx}{eff_year}{next_ser:04d}"
 
     @staticmethod
-    def get_dashboard_summary() -> Dict[str, Any]:
+    def get_dashboard_summary(allowed_services: Optional[List[str]] = None) -> Dict[str, Any]:
         as_at = datetime.date.today()
         as_at_str = as_at.strftime("%Y-%m-%d")
+        scope_sql = "COALESCE(is_voided, 0) = 0"
+        scope_params: List[Any] = []
+        if allowed_services is not None and "ALL" not in allowed_services:
+            if len(allowed_services) == 0:
+                scope_sql = "0=1"
+            else:
+                placeholders = ",".join(["?"] * len(allowed_services))
+                scope_sql = f"COALESCE(is_voided, 0) = 0 AND UPPER(service_code) IN ({placeholders})"
+                scope_params = [s.upper() for s in allowed_services]
+
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("""
+            cur.execute(f"""
                 SELECT firm_code, SUM(dr) as total_dr, SUM(cr) as total_cr, (SUM(dr) - SUM(cr)) as balance
-                FROM transactions WHERE COALESCE(is_voided, 0) = 0 GROUP BY firm_code
-            """)
+                FROM transactions WHERE {scope_sql} GROUP BY firm_code
+            """, scope_params)
             firm_stats = {r["firm_code"]: dict(r) for r in cur.fetchall()}
 
-            cur.execute("SELECT COUNT(*) as tx_count, SUM(dr) as total_dr, SUM(cr) as total_cr FROM transactions WHERE COALESCE(is_voided, 0) = 0")
+            cur.execute(f"SELECT COUNT(*) as tx_count, SUM(dr) as total_dr, SUM(cr) as total_cr FROM transactions WHERE {scope_sql}", scope_params)
             grand = dict(cur.fetchone())
             grand_balance = round((grand["total_dr"] or 0.0) - (grand["total_cr"] or 0.0), 2)
 
             cur.execute("SELECT COUNT(*) FROM clients WHERE is_active = 1")
             client_count = cur.fetchone()[0]
 
-            cur.execute("""
+            cur.execute(f"""
                 SELECT client_code, company_name, (SUM(dr) - SUM(cr)) as outstanding
-                FROM transactions WHERE COALESCE(is_voided, 0) = 0
+                FROM transactions WHERE {scope_sql}
                 GROUP BY client_code, company_name HAVING outstanding > 0.01
                 ORDER BY outstanding DESC LIMIT 5
-            """)
+            """, scope_params)
             top_debtors = [dict(r) for r in cur.fetchall()]
 
             # Single query instead of N+1 connections per client
-            cur.execute("""
+            cur.execute(f"""
                 SELECT * FROM transactions
-                WHERE COALESCE(is_voided, 0) = 0 AND tx_date <= ?
+                WHERE {scope_sql} AND tx_date <= ?
                 ORDER BY client_code ASC, tx_date ASC, id ASC
-            """, (as_at_str,))
+            """, scope_params + [as_at_str])
             txs_by_client: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             for row in cur.fetchall():
                 d_row = dict(row)
@@ -1089,6 +1116,7 @@ class ImportBatchRepository:
                         snap.get("address", ""), snap.get("phone", ""), snap.get("email", ""),
                         snap.get("custom_fields_json", "{}"), int(snap.get("is_active", 1)), now_iso, int(snap["id"])
                     ))
+                    cur.execute("UPDATE transactions SET company_name = ? WHERE client_id = ?", (snap["company_name"], int(snap["id"])))
             elif b_type == "BILLING":
                 for tid in payload.get("added_ids", []):
                     cur.execute("DELETE FROM transactions WHERE id = ?", (int(tid),))
@@ -1158,19 +1186,28 @@ class ImportBatchRepository:
 
 class ReportRepository:
     @staticmethod
-    def get_full_aged_debtors_report(as_at_date: Optional[str] = None) -> List[Dict[str, Any]]:
+    def get_full_aged_debtors_report(as_at_date: Optional[str] = None,
+                                     allowed_services: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         as_at = parse_date(as_at_date) if as_at_date else datetime.date.today()
         as_at_str = as_at.strftime("%Y-%m-%d")
+        if allowed_services is not None and "ALL" not in allowed_services and len(allowed_services) == 0:
+            return []
         clients = ClientRepository.get_all(limit=10000, include_inactive=True)
 
         txs_by_client: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("""
+            query = """
                 SELECT * FROM transactions
                 WHERE COALESCE(is_voided, 0) = 0 AND tx_date <= ?
-                ORDER BY client_code ASC, tx_date ASC, id ASC
-            """, (as_at_str,))
+            """
+            params: List[Any] = [as_at_str]
+            if allowed_services is not None and "ALL" not in allowed_services:
+                placeholders = ",".join(["?"] * len(allowed_services))
+                query += f" AND UPPER(service_code) IN ({placeholders})"
+                params.extend([s.upper() for s in allowed_services])
+            query += " ORDER BY client_code ASC, tx_date ASC, id ASC"
+            cur.execute(query, params)
             for row in cur.fetchall():
                 d_row = dict(row)
                 txs_by_client[d_row["client_code"].upper()].append(d_row)
@@ -1203,7 +1240,10 @@ class ReportRepository:
         return report_rows
 
     @staticmethod
-    def get_bank_reconciliation_report(start_date: str = "", end_date: str = "") -> List[Dict[str, Any]]:
+    def get_bank_reconciliation_report(start_date: str = "", end_date: str = "",
+                                       allowed_services: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+        if allowed_services is not None and "ALL" not in allowed_services and len(allowed_services) == 0:
+            return []
         with get_db() as conn:
             cur = conn.cursor()
             query = """
@@ -1213,6 +1253,10 @@ class ReportRepository:
                 WHERE tx_type = 'Collection' AND COALESCE(is_voided, 0) = 0
             """
             params: List[Any] = []
+            if allowed_services is not None and "ALL" not in allowed_services:
+                placeholders = ",".join(["?"] * len(allowed_services))
+                query += f" AND UPPER(service_code) IN ({placeholders})"
+                params.extend([s.upper() for s in allowed_services])
             if start_date:
                 query += " AND tx_date >= ?"
                 params.append(start_date)

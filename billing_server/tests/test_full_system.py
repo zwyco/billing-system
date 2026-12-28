@@ -794,6 +794,88 @@ def run_all_tests():
         assert st_6th == 429, f"Locked account must stay 429 during 5-minute lockout, got {st_6th}"
         print("  [PASS] 19-20. Admin 8-char PIN rule, PIN-change session revocation, & 5-failure HTTP 429 login rate limit verified.")
 
+        # 21. Final Audit Regressions:
+        #     - Cross-dept #DELETE & custom-ref EDIT/hijack blocked in billing Excel diff/apply
+        #     - Empty allowed_services gets [] on /api/resources/catalog
+        #     - AR-only user sees only AR balances/reports on /api/clients, /api/reports/aged-debtors, /api/reports/bank-recon, /api/dashboard
+        #     - Editing a voided tx via Excel restores is_voided = 0
+        TransactionRepository.add_transaction(
+            client_code="C-101", tx_date="2026-06-20", firm_code="CO2",
+            service_code="AUD", tx_type="Invoice", ref_no="CUSTOMAUD99",
+            particular="SECRET AUDIT FEE", dr=4321.00, cr=0.0, created_by="admin"
+        )
+        wb_probe = openpyxl.Workbook()
+        ws_p = wb_probe.active
+        ws_p.title = "Invoice"
+        ws_p.append(["Billing Template"])
+        ws_p.append(["Note"])
+        ws_p.append([])
+        ws_p.append(["No.", "Billing Firm", "Ref. No.", "Company Name", "Month", "Year", "Invoice Date", "Amount", "Statement Description", "Account / Bank", "Internal Remark"])
+        ws_p.append(["#", "CO1", "#SAMPLE", "#SAMPLE", "JAN", 2026, "2026-01-01", 100.0, "#SAMPLE", "CASH", ""])
+        ws_p.append(["#DELETE", "CO1", "AUD-20260001", "A&M GLOBAL HOLDINGS SDN BHD", "JUN", 2026, "2026-06-20", 10.0, "", "", ""])
+        ws_p.append([1, "CO1", "CUSTOMAUD99", "A&M GLOBAL HOLDINGS SDN BHD", "JUN", 2026, "2026-06-20", 1.0, "HIJACK ATTEMPT", "CASH", ""])
+        buf_probe = io.BytesIO()
+        wb_probe.save(buf_probe)
+        wb_probe.close()
+
+        # Re-login user1 (PIN was changed to 5678 in test 19) with AR-only + rep_view=True + tx_edit_any=True
+        code, _ = admin.request_json("/api/users", "POST", {
+            "id": u1["id"], "username": "user1", "staff_id": "ID-001", "display_name": "AR Senior",
+            "is_active": True, "is_admin": False, "allowed_services": "AR",
+            "permissions": {
+                "clients_view": True, "tx_view": True, "tx_add": True, "tx_edit_any": True,
+                "tx_import": True, "rep_view": True, "tpl_download": True
+            }
+        })
+        assert code == 200
+        ar_senior = TestClient(base_url)
+        c_ar, r_ar = ar_senior.request_json("/api/login", "POST", {"username": "user1", "password": "5678"})
+        assert c_ar == 200 and r_ar["success"]
+
+        st_pr, pr_res = ar_senior.upload_multipart("/api/excel/preview-billing-sheet", "probe.xlsx", buf_probe.getvalue(), {"service_code": "AR"})
+        assert st_pr == 200 and len(pr_res["changes"]) == 0, f"AR-only user leaked/matched AUD transactions in Excel preview: {pr_res}"
+        # Even direct call to apply_billing_sheet_diff cannot hijack CUSTOMAUD99
+        hijack_res = apply_billing_sheet_diff(
+            changes=[{"change_id": "hj1", "action": "EDIT", "record": {"client_code": "C-101", "company_name": "A&M GLOBAL HOLDINGS SDN BHD", "tx_date": "2026-06-20", "firm_code": "CO1", "service_code": "AR", "tx_type": "Invoice", "ref_no": "CUSTOMAUD99", "particular": "HIJACKED", "dr": 1.0, "cr": 0.0}}],
+            selected_ids=["hj1"], filename="hijack.xlsx", username="user1",
+            can_edit_any=True, allowed_services=["AR"]
+        )
+        assert hijack_res["edited_count"] == 0 and TransactionRepository.get_by_ref("CUSTOMAUD99")["service_code"] == "AUD"
+
+        # AR-only user's /api/clients, /api/reports/aged-debtors, & /api/dashboard must NOT include CO2/AUD transactions
+        _, c_ar_clients = ar_senior.request_json("/api/clients?q=C-103")
+        assert c_ar_clients["clients"] == []  # C-103 was deactivated in test 12d
+        _, c_ar_c101 = ar_senior.request_json("/api/clients?q=C-101")
+        _, c_adm_c101 = admin.request_json("/api/clients?q=C-101")
+        assert c_ar_c101["clients"][0]["current_balance"] < c_adm_c101["clients"][0]["current_balance"], "AR-only /api/clients leaked CO2/AUD balance!"
+        _, ar_aged = ar_senior.request_json("/api/reports/aged-debtors?date=2026-12-31")
+        assert all(r["client_code"] != "C-103" for r in ar_aged["rows"]), "AR-only aged debtors leaked AUD-only client C-103!"
+        _, ar_dash = ar_senior.request_json("/api/dashboard")
+        assert "CO2" not in ar_dash["summary"]["firm_stats"], f"AR-only dashboard leaked CO2 firm stats: {ar_dash['summary']['firm_stats']}"
+
+        # User with empty allowed_services gets [] departments on /api/resources/catalog
+        u3_client = TestClient(base_url)
+        c_u3, r_u3 = u3_client.request_json("/api/login", "POST", {"username": "user3", "password": "1233"})
+        assert c_u3 == 200 and r_u3["success"]
+        _, cat_u3 = u3_client.request_json("/api/resources/catalog")
+        assert cat_u3["departments"] == [], f"User with empty allowed_services leaked departments in catalog: {cat_u3['departments']}"
+
+        # Editing a voided transaction via apply_billing_sheet_diff restores is_voided = 0
+        void_tid = TransactionRepository.add_transaction(
+            client_code="C-101", tx_date="2026-06-21", firm_code="CO1",
+            service_code="AR", tx_type="Invoice", ref_no="AR-VOID-RESTORE",
+            particular="TO BE VOIDED", dr=200.0, cr=0.0, created_by="admin"
+        )
+        TransactionRepository.void_or_delete_transaction(void_tid, "admin", reason="mistake")
+        assert TransactionRepository.get_by_id(void_tid)["is_voided"] == 1
+        rest_res = apply_billing_sheet_diff(
+            changes=[{"change_id": "rv1", "action": "EDIT", "record": {"client_code": "C-101", "company_name": "A&M GLOBAL HOLDINGS SDN BHD", "tx_date": "2026-06-21", "firm_code": "CO1", "service_code": "AR", "tx_type": "Invoice", "ref_no": "AR-VOID-RESTORE", "particular": "RESTORED", "dr": 200.0, "cr": 0.0}}],
+            selected_ids=["rv1"], filename="restore.xlsx", username="admin",
+            can_edit_any=True
+        )
+        assert rest_res["edited_count"] == 1 and TransactionRepository.get_by_id(void_tid)["is_voided"] == 0, "Excel EDIT failed to restore voided transaction!"
+        print("  [PASS] 21. Audit regression tests (cross-dept Excel leak/hijack, empty-scope catalog, scoped reports/clients, void restore) verified.")
+
         print("\n=================================================================")
         print("  ALL BILLING DESK E2E, PHASE 1 & PHASE 2 SUITES PASSED (100%)!")
         print("=================================================================")

@@ -15,12 +15,20 @@ def build():
     print("  BUILDING STANDALONE BillingServer.exe FOR WINDOWS")
     print("=" * 65)
 
-    # 1. Check pyinstaller
-    try:
-        import PyInstaller  # noqa: F401
-    except ImportError:
-        print("[!] PyInstaller is not installed. Installing via pip...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller", "openpyxl", "cryptography"])
+    # 1. Check required packaging & runtime dependencies (including cryptography>=42 for AES-256-GCM .ebak vaults)
+    missing_pkgs = []
+    for mod_name, pip_spec in (
+        ("PyInstaller", "pyinstaller"),
+        ("openpyxl", "openpyxl>=3.1.0"),
+        ("cryptography", "cryptography>=42.0.0"),
+    ):
+        try:
+            __import__(mod_name)
+        except ImportError:
+            missing_pkgs.append(pip_spec)
+    if missing_pkgs:
+        print(f"[!] Missing build/runtime packages ({', '.join(missing_pkgs)}). Installing via pip...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", *missing_pkgs])
 
     # 2. Add-data syntax: on Windows it uses ';' on Mac/Linux ':'
     sep = ";" if sys.platform.startswith("win") else ":"
@@ -36,8 +44,10 @@ def build():
         "--add-data", docs_data,
         "--hidden-import", "openpyxl",
         "--hidden-import", "sqlite3",
+        "--collect-all", "cryptography",
         "--hidden-import", "cryptography",
         "--hidden-import", "cryptography.hazmat.primitives.ciphers.aead",
+        "--hidden-import", "cryptography.hazmat.bindings._rust",
         os.path.join(BASE_DIR, "start_server.py")
     ]
 

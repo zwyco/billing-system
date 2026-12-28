@@ -242,7 +242,7 @@
                 <div class="card" style="border-top: 4px solid #6366F1;">
                     <div class="card-header"><h3>🔒 Encrypted Off-Site Backup Vault (.ebak)</h3></div>
                     <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.75rem;">
-                        Taking a backup home on USB or cloud? Encrypt it with a passphrase (<code>PBKDF2-HMAC-SHA256</code>, 200,000 rounds). Nobody can read a single byte without your passphrase!
+                        Taking a backup home on USB or cloud? Encrypt it with a passphrase (<code>AES-256-GCM</code> + <code>PBKDF2-HMAC-SHA256</code>, 600,000 rounds). Nobody can read a single byte without your passphrase!
                     </p>
                     <div style="display:flex;gap:0.5rem;margin-bottom:0.85rem;">
                         <input type="password" id="vault-pass" placeholder="Enter Vault Passphrase (min 6 chars)">
@@ -961,6 +961,8 @@
                 } else {
                     box.innerHTML = `<div style="background:#FEE2E2;color:#991B1B;padding:0.65rem;border-radius:5px;font-size:0.82rem;">🚨 <strong>Tamper / Corruption Alert:</strong> ${ig.tamper_warnings.map(escapeHtml).join(", ")}</div>`;
                 }
+            } else {
+                box.innerHTML = `<div style="background:#FEE2E2;color:#991B1B;padding:0.65rem;border-radius:5px;font-size:0.82rem;">❌ <strong>Integrity Check Failed:</strong> ${escapeHtml(res && res.error ? res.error : "Unable to verify database integrity.")}</div>`;
             }
         }
 
@@ -1019,7 +1021,10 @@
             if (!confirm(`Undo Excel Upload Batch #${batchId}? Newly added records in that upload will be removed and edited records will revert to their previous values.`)) return;
             const res = await apiRequest("/api/import-batches/undo", "POST", { batch_id: batchId });
             if (res && res.success) {
-                alert(`Batch #${batchId} reverted cleanly!`);
+                const warnTxt = (res.warnings && res.warnings.length > 0)
+                    ? `\n\nNotes:\n- ${res.warnings.join("\n- ")}`
+                    : "";
+                alert(`Batch #${batchId} reverted cleanly!${warnTxt}`);
                 loadImportBatches();
                 loadAuditLogs();
             } else {

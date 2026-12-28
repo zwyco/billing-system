@@ -334,8 +334,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path.startswith("/static/"):
             rel_path = os.path.normpath(path[8:]).lstrip("/\\")
-            f_path = os.path.abspath(os.path.join(STATIC_DIR, rel_path))
-            if not f_path.startswith(os.path.abspath(STATIC_DIR)):
+            static_root = os.path.abspath(STATIC_DIR)
+            f_path = os.path.abspath(os.path.join(static_root, rel_path))
+            if os.path.commonpath([static_root, f_path]) != static_root:
                 self.send_error(403, "Forbidden")
                 return
             mime = "text/css" if path.endswith(".css") else ("application/javascript" if path.endswith(".js") else "text/plain")
@@ -411,7 +412,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             is_admin = bool(user.get("is_admin", False))
             can_reports = has_permission(user, "rep_view")
             if is_admin or can_reports:
-                summary = TransactionRepository.get_dashboard_summary()
+                summary = TransactionRepository.get_dashboard_summary(allowed_services=_user_scoped_services(user))
                 storage_info = get_storage_diagnostics() if is_admin else None
             else:
                 my_recent, my_total = TransactionRepository.get_ledger(
@@ -476,7 +477,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             limit = int(query.get("limit", [2000])[0])
             self._send_json({
                 "success": True,
-                "clients": ClientRepository.get_all(search=q, limit=limit),
+                "clients": ClientRepository.get_all(search=q, limit=limit, allowed_services=_user_scoped_services(user)),
                 "custom_columns": ClientCustomColumnRepository.get_all(include_inactive=False),
             })
             return
@@ -581,12 +582,12 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
         elif path == "/api/reports/aged-debtors":
             if not self._require_perm(user, "rep_view"): return
-            self._send_json({"success": True, "rows": ReportRepository.get_full_aged_debtors_report(query.get("date", [""])[0])})
+            self._send_json({"success": True, "rows": ReportRepository.get_full_aged_debtors_report(query.get("date", [""])[0], allowed_services=_user_scoped_services(user))})
             return
 
         elif path == "/api/reports/bank-recon":
             if not self._require_perm(user, "rep_view"): return
-            self._send_json({"success": True, "rows": ReportRepository.get_bank_reconciliation_report(query.get("start", [""])[0], query.get("end", [""])[0])})
+            self._send_json({"success": True, "rows": ReportRepository.get_bank_reconciliation_report(query.get("start", [""])[0], query.get("end", [""])[0], allowed_services=_user_scoped_services(user))})
             return
 
         elif path == "/api/reports/download-aged-debtors":
@@ -594,7 +595,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 date_str = query.get("date", [""])[0]
                 as_at = parse_date(date_str) if date_str else ClockGuardian.get_server_date()
-                out_path = export_boss_aged_debtors_excel(as_at.strftime("%Y-%m-%d"))
+                out_path = export_boss_aged_debtors_excel(as_at.strftime("%Y-%m-%d"), allowed_services=_user_scoped_services(user))
                 self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"Boss_Aged_Debtors_Report_{as_at.strftime('%Y%m%d')}.xlsx", delete_after=True)
             except ValueError as e:
                 self._send_json({"success": False, "error": str(e)}, status=400)
@@ -605,7 +606,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/reports/download-bank-recon":
             if not self._require_perm(user, "rep_export"): return
             try:
-                out_path = export_bank_reconciliation_excel(query.get("start", [""])[0], query.get("end", [""])[0])
+                out_path = export_bank_reconciliation_excel(query.get("start", [""])[0], query.get("end", [""])[0], allowed_services=_user_scoped_services(user))
                 srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
                 self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"Bank_Reconciliation_Report_{srv_d}.xlsx", delete_after=True)
             except Exception as e:
@@ -636,7 +637,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/excel/export-client-master":
             if not self._require_perm(user, "clients_export"): return
             try:
-                out_path = export_client_master_excel()
+                out_path = export_client_master_excel(allowed_services=_user_scoped_services(user))
                 srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
                 self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"CLIENT_MASTER_EXPORT_{srv_d}.xlsx", delete_after=True)
             except Exception as e:
@@ -647,7 +648,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/resources/catalog":
             all_depts = DepartmentRepository.get_all(include_inactive=False)
             allowed = user.get("allowed_services_list", [])
-            visible_depts = all_depts if (user.get("is_admin") or "ALL" in allowed or not allowed) else [d for d in all_depts if d["code"].upper() in allowed]
+            visible_depts = all_depts if (user.get("is_admin") or "ALL" in allowed) else [d for d in all_depts if d["code"].upper() in allowed]
             self._send_json({
                 "success": True,
                 "departments": visible_depts,
