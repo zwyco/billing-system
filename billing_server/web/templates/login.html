@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Sign In</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+    <style>
+        body {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            background: linear-gradient(135deg, #153755 0%, #1F4E78 50%, #0F4C5C 100%);
+        }
+        .login-card {
+            background: white;
+            padding: 2.35rem;
+            border-radius: 10px;
+            box-shadow: 0 12px 28px rgba(0,0,0,0.28);
+            width: 92%;
+            max-width: 430px;
+        }
+        .login-header {
+            text-align: center;
+            margin-bottom: 1.65rem;
+        }
+        .login-header h2 {
+            color: var(--primary);
+            font-size: 1.45rem;
+            margin-bottom: 0.25rem;
+        }
+        .login-header p {
+            color: var(--text-muted);
+            font-size: 0.85rem;
+        }
+        .roster-chips {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.4rem;
+            margin-top: 0.45rem;
+        }
+        .roster-chip {
+            background: #F1F5F9;
+            border: 1px solid var(--border);
+            color: var(--text-main);
+            border-radius: 999px;
+            padding: 0.18rem 0.6rem;
+            font-size: 0.76rem;
+            cursor: pointer;
+        }
+        .roster-chip:hover {
+            background: var(--primary-light);
+            border-color: var(--primary);
+        }
+    </style>
+</head>
+<body>
+    <div class="login-card">
+        <div class="login-header">
+            <h2 id="login-brand-title">📒 Billing Desk</h2>
+            <p id="login-brand-sub">Client Accounts & Statements | 客户账务台</p>
+        </div>
+
+        <form id="login-form" onsubmit="handleLogin(event)">
+            <div class="form-group">
+                <label for="username">Username or Staff ID / 账号或工号:</label>
+                <input type="text" id="username" placeholder="e.g. admin, user1, or ID-001" required autofocus autocomplete="username">
+                <div id="roster-box" class="roster-chips"></div>
+            </div>
+
+            <div class="form-group">
+                <label for="password">Security PIN / 密码:</label>
+                <input type="password" id="password" placeholder="Enter your PIN" required autocomplete="current-password">
+            </div>
+
+            <div id="error-msg" style="display:none;background:#FEE2E2;color:#991B1B;padding:0.6rem;border-radius:5px;font-size:0.84rem;margin-bottom:1rem;text-align:center;"></div>
+
+            <button type="submit" class="btn btn-primary" style="width: 100%; justify-content: center; padding: 0.72rem;">
+                🔐 Sign In / 登录
+            </button>
+        </form>
+
+        <div style="margin-top: 1.15rem; font-size: 0.75rem; text-align: center; color: var(--text-muted);">
+            100% Offline Office LAN | Multi-Department Account Book
+        </div>
+    </div>
+
+    <script>
+        document.addEventListener("DOMContentLoaded", async () => {
+            try {
+                const res = await fetch("/api/public/login-roster");
+                const data = await res.json();
+                if (data && data.brand) {
+                    document.getElementById("login-brand-title").innerText = "📒 " + data.brand.brand_title;
+                    document.getElementById("login-brand-sub").innerText = data.brand.brand_subtitle || "";
+                }
+                if (data && data.users && data.users.length > 0) {
+                    document.getElementById("roster-box").innerHTML = data.users.map(u => {
+                        const tag = u.staff_id ? `${u.username} (${u.staff_id})` : u.username;
+                        return `<span class="roster-chip" onclick="pickAccount('${u.username}')">${u.is_admin ? '👑 ' : '👤 '}${tag}</span>`;
+                    }).join("");
+                }
+            } catch (e) {}
+        });
+
+        function pickAccount(uname) {
+            document.getElementById("username").value = uname;
+            document.getElementById("password").focus();
+        }
+
+        async function handleLogin(e) {
+            e.preventDefault();
+            const u = document.getElementById("username").value.trim();
+            const p = document.getElementById("password").value;
+            const errDiv = document.getElementById("error-msg");
+            errDiv.style.display = "none";
+
+            const res = await fetch("/api/login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ username: u, password: p })
+            });
+            const data = await res.json();
+            if (data.success) {
+                window.location.href = "/dashboard";
+            } else {
+                errDiv.innerText = data.error || "Invalid Username/Staff ID or PIN.";
+                errDiv.style.display = "block";
+            }
+        }
+    </script>
+</body>
+</html>

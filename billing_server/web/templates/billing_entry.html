@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Billing & Upload</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing" class="active">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container" style="max-width: 1120px;">
+        <!-- Top Action Card: Single Entry + Inline Excel Template Download & Smart Diff Upload -->
+        <div class="card" style="margin-bottom: 1.3rem;">
+            <div class="card-header">
+                <div>
+                    <h3>📝 Record Billing or Upload Excel Sheet / 账目录入与Excel批量同步</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">
+                        Key in a single bill below, OR download your department's Excel sheet, fill/edit in Excel, and click <strong>Upload Billing Excel</strong> to preview changes!
+                    </p>
+                </div>
+                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                    <a href="/api/excel/templates/department-billing" class="btn btn-secondary btn-sm" data-perm="tpl_download">📋 Template Invoice (.xlsx)</a>
+                    <button type="button" class="btn btn-secondary btn-sm" data-perm="tpl_download" onclick="downloadCurrentDeptTemplate()">📋 Dept Template</button>
+                    <button type="button" class="btn btn-success btn-sm" data-perm="tx_import" onclick="openSmartExcelModal('BILLING', document.getElementById('entry-service').value, () => loadMyRecentEntries())">📤 Upload Billing Excel (Preview Diff)</button>
+                    <a href="/ledger" data-perm="tx_view" class="btn btn-secondary btn-sm">📑 Full Dept Ledger</a>
+                </div>
+            </div>
+
+            <form id="billing-form" data-perm="tx_add" onsubmit="submitBilling(event)">
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.95rem;">
+                    <div class="form-group" style="grid-column: span 2;">
+                        <label for="entry-client">Target Client / 客户 (*Required):</label>
+                        <select id="entry-client" required>
+                            <option value="">-- Select Master Client --</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="entry-date">Transaction Date / 日期:</label>
+                        <input type="date" id="entry-date" required onchange="updateSuggestedRef()">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="entry-service">Department Folder / 业务部门:</label>
+                        <select id="entry-service" required onchange="handleDeptChange()"></select>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="entry-type">Transaction Type / 账目类型:</label>
+                        <select id="entry-type" required onchange="updateSuggestedRef()">
+                            <option value="Invoice">Invoice / 发票 (Debit 应收增加)</option>
+                            <option value="CreditNote">Credit Note / 贷项通知单 (Credit 冲减)</option>
+                            <option value="Collection">Collection / 客户付款 (Credit 收到还款)</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="entry-ref">Reference No / 单号 (Auto-Calculated):</label>
+                        <input type="text" id="entry-ref" required placeholder="Generating next ref...">
+                    </div>
+
+                    <div class="form-group">
+                        <label for="entry-amount">Amount / 金额 (RM):</label>
+                        <input type="number" step="0.01" min="0.01" id="entry-amount" placeholder="0.00" required>
+                    </div>
+
+                    <div class="form-group">
+                        <label for="entry-bank">Payment Account / 银行账户:</label>
+                        <select id="entry-bank">
+                            <option value="">-- None / N/A --</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group" style="grid-column: span 2;">
+                        <label for="entry-desc">Particular / 摘要说明 (Tip: mention Invoice Ref when recording payment for a specific bill):</label>
+                        <input type="text" id="entry-desc" placeholder="e.g. ANNUAL RETURN FEE 2026">
+                    </div>
+
+                    <div class="form-group" style="grid-column: span 2;">
+                        <label for="entry-remark">Internal Remark / 内部备注:</label>
+                        <input type="text" id="entry-remark" placeholder="Optional staff memo...">
+                    </div>
+                </div>
+
+                <div id="entry-alert" style="display: none; padding: 0.75rem; border-radius: 5px; margin-bottom: 1rem;"></div>
+
+                <div style="display: flex; justify-content: flex-end; gap: 0.75rem;">
+                    <button type="reset" class="btn btn-secondary">Clear</button>
+                    <button type="submit" class="btn btn-primary" id="btn-submit-tx">💾 Save Entry / 确认保存</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Instant Visual Confirmation for Staff: My Recent Entries -->
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h3>📋 My Recent Entries / 我最近录入或导入的记录</h3>
+                    <p style="font-size: 0.82rem; color: var(--text-muted);">Instant confirmation of the last 12 entries recorded under your account.</p>
+                </div>
+                <button class="btn btn-secondary btn-sm" onclick="loadMyRecentEntries()">🔄 Refresh</button>
+            </div>
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Date</th>
+                            <th>Ref No</th>
+                            <th>Client</th>
+                            <th>Dept</th>
+                            <th>Type</th>
+                            <th>Particular</th>
+                            <th class="text-right">Debit (RM)</th>
+                            <th class="text-right">Credit (RM)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="my-recent-body">
+                        <tr><td colspan="8" class="text-center text-muted">Loading your recent entries...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <footer>Billing Desk | Multi-Department Billing Workspace</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        let DEPT_FIRMS = {};
+        let DEPT_PARTICULARS = {};
+
+        document.addEventListener("userReady", async () => {
+            document.getElementById("entry-date").value = new Date().toISOString().split("T")[0];
+
+            const [dRes, bRes, cRes] = await Promise.all([
+                apiRequest("/api/departments?scoped=1"),
+                apiRequest("/api/banks"),
+                apiRequest("/api/clients?limit=5000")
+            ]);
+
+            const srvSel = document.getElementById("entry-service");
+            srvSel.innerHTML = "";
+            if (dRes && dRes.departments && dRes.departments.length > 0) {
+                dRes.departments.forEach(d => {
+                    DEPT_FIRMS[d.code] = d.firm_code;
+                    DEPT_PARTICULARS[d.code] = d.default_particular || d.name;
+                    const opt = document.createElement("option");
+                    opt.value = d.code;
+                    opt.text = `${d.code} — ${d.name} (${d.firm_code})`;
+                    srvSel.appendChild(opt);
+                });
+            } else {
+                const opt = document.createElement("option");
+                opt.value = "";
+                opt.text = "-- No departments assigned to your account --";
+                srvSel.appendChild(opt);
+                const btn = document.getElementById("btn-submit-tx");
+                if (btn) btn.disabled = true;
+            }
+
+            if (bRes && bRes.banks) {
+                const bSel = document.getElementById("entry-bank");
+                bRes.banks.forEach(b => {
+                    const opt = document.createElement("option");
+                    opt.value = b.label;
+                    opt.text = `${b.label} (${b.bank_name})`;
+                    bSel.appendChild(opt);
+                });
+            }
+
+            if (cRes && cRes.clients) {
+                const sel = document.getElementById("entry-client");
+                cRes.clients.forEach(c => {
+                    const opt = document.createElement("option");
+                    opt.value = c.client_code;
+                    opt.text = `${c.client_code} — ${c.company_name}`;
+                    sel.appendChild(opt);
+                });
+            }
+
+            if (srvSel.value) handleDeptChange();
+            loadMyRecentEntries();
+        });
+
+        function downloadCurrentDeptTemplate() {
+            const dept = document.getElementById("entry-service").value || "";
+            window.location.href = `/api/excel/templates/department-billing?service=${encodeURIComponent(dept)}`;
+        }
+
+        function handleDeptChange() {
+            const dept = document.getElementById("entry-service").value;
+            const desc = document.getElementById("entry-desc");
+            if (DEPT_PARTICULARS[dept]) desc.value = DEPT_PARTICULARS[dept];
+            updateSuggestedRef();
+        }
+
+        async function loadMyRecentEntries() {
+            const tbody = document.getElementById("my-recent-body");
+            const res = await apiRequest("/api/ledger?mine=1&limit=12");
+            if (!res || !res.rows || res.rows.length === 0) {
+                tbody.innerHTML = "<tr><td colspan='8' class='text-center text-muted'>No entries recorded by you yet today.</td></tr>";
+                return;
+            }
+            tbody.innerHTML = res.rows.map(r => `
+                <tr>
+                    <td>${escapeHtml(r.tx_date)}</td>
+                    <td><strong>${escapeHtml(r.ref_no)}</strong></td>
+                    <td>${escapeHtml(r.client_code)} — ${escapeHtml(r.company_name)}</td>
+                    <td><span class="badge badge-inv">${escapeHtml(r.service_code)}</span></td>
+                    <td>${escapeHtml(r.tx_type)}</td>
+                    <td>${escapeHtml(r.particular || "-")}</td>
+                    <td class="text-right font-mono">${r.dr > 0 ? r.dr.toLocaleString(undefined, {minimumFractionDigits:2}) : "-"}</td>
+                    <td class="text-right font-mono">${r.cr > 0 ? r.cr.toLocaleString(undefined, {minimumFractionDigits:2}) : "-"}</td>
+                </tr>
+            `).join("");
+        }
+
+        async function submitBilling(e) {
+            e.preventDefault();
+            const btn = document.getElementById("btn-submit-tx");
+            const alertBox = document.getElementById("entry-alert");
+            alertBox.style.display = "none";
+            btn.disabled = true;
+
+            const srv = document.getElementById("entry-service").value;
+            const txType = document.getElementById("entry-type").value;
+            const amount = parseFloat(document.getElementById("entry-amount").value);
+
+            const payload = {
+                client_code: document.getElementById("entry-client").value,
+                tx_date: document.getElementById("entry-date").value,
+                firm_code: DEPT_FIRMS[srv] || "CO1",
+                service_code: srv,
+                tx_type: txType,
+                ref_no: document.getElementById("entry-ref").value.trim(),
+                particular: document.getElementById("entry-desc").value.trim(),
+                dr: txType === "Invoice" ? amount : 0,
+                cr: txType !== "Invoice" ? amount : 0,
+                bank_account: document.getElementById("entry-bank").value,
+                remark: document.getElementById("entry-remark").value.trim(),
+            };
+
+            const res = await apiRequest("/api/billing", "POST", payload);
+            btn.disabled = false;
+
+            alertBox.style.display = "block";
+            if (res && res.success) {
+                alertBox.style.background = "#DCFCE7";
+                alertBox.style.color = "#166534";
+                alertBox.innerHTML = `✅ <strong>Saved:</strong> ${escapeHtml(payload.ref_no)} recorded.`;
+                document.getElementById("entry-amount").value = "";
+                updateSuggestedRef();
+                loadMyRecentEntries();
+            } else {
+                alertBox.style.background = "#FEE2E2";
+                alertBox.style.color = "#991B1B";
+                alertBox.innerHTML = `❌ <strong>Error:</strong> ${escapeHtml(res ? res.error : "Failed to save")}`;
+            }
+        }
+    </script>
+</body>
+</html>

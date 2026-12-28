@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Ledger</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger" class="active">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h3>📑 Billing & Transaction Ledger / 部门与总账明细</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">
+                        Download the live Excel ledger to edit offline, then click <strong>Upload / Sync Excel</strong> to review every change before applying!
+                    </p>
+                </div>
+                <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+                    <label class="perm-item" style="font-size: 0.82rem;">
+                        <input type="checkbox" id="ledger-voided" onchange="loadLedger(true)"> Show Voided
+                    </label>
+                    <button class="btn btn-secondary btn-sm" data-perm="tx_export" onclick="exportLedgerExcel()">📥 Download Live Excel</button>
+                    <button class="btn btn-success btn-sm" data-perm="tx_import" onclick="openSmartExcelModal('BILLING', document.getElementById('ledger-service').value, () => loadLedger(true))">📤 Upload / Sync Excel</button>
+                </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 0.65rem; background: #F8FAFC; padding: 0.9rem; border-radius: 6px; border: 1px solid var(--border); margin-bottom: 1.1rem;">
+                <div>
+                    <label style="font-size: 0.78rem; font-weight: 600;">Search:</label>
+                    <input type="text" id="ledger-search" placeholder="Ref No, Client, Particular..." oninput="loadLedger(true)">
+                </div>
+                <div>
+                    <label style="font-size: 0.78rem; font-weight: 600;">Department:</label>
+                    <select id="ledger-service" onchange="loadLedger(true)">
+                        <option value="">-- All Permitted Depts --</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="font-size: 0.78rem; font-weight: 600;">Firm:</label>
+                    <select id="ledger-firm" onchange="loadLedger(true)">
+                        <option value="">-- All Firms --</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="font-size: 0.78rem; font-weight: 600;">Type:</label>
+                    <select id="ledger-type" onchange="loadLedger(true)">
+                        <option value="">-- All Types --</option>
+                        <option value="Invoice">Invoice (Dr)</option>
+                        <option value="CreditNote">Credit Note (Cr)</option>
+                        <option value="Collection">Collection (Cr)</option>
+                    </select>
+                </div>
+                <div>
+                    <label style="font-size: 0.78rem; font-weight: 600;">From Date:</label>
+                    <input type="date" id="ledger-start" onchange="loadLedger(true)">
+                </div>
+                <div>
+                    <label style="font-size: 0.78rem; font-weight: 600;">To Date:</label>
+                    <input type="date" id="ledger-end" onchange="loadLedger(true)">
+                </div>
+            </div>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th style="width: 96px;">Date</th>
+                            <th style="width: 135px;">Ref No</th>
+                            <th style="width: 90px;">Code</th>
+                            <th>Company Name</th>
+                            <th style="width: 65px;">Firm</th>
+                            <th style="width: 65px;">Dept</th>
+                            <th>Particular</th>
+                            <th style="width: 105px;" class="text-right">Debit (RM)</th>
+                            <th style="width: 105px;" class="text-right">Credit (RM)</th>
+                            <th style="width: 85px;">By</th>
+                            <th style="width: 95px;" class="text-right">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="ledger-table-body"></tbody>
+                </table>
+            </div>
+
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 1rem; padding-top: 0.75rem; border-top: 1px solid var(--border);">
+                <span id="ledger-pagination" class="text-muted" style="font-size: 0.84rem;">Showing records</span>
+                <div style="display: flex; gap: 0.5rem;">
+                    <button class="btn btn-secondary btn-sm" onclick="prevLedgerPage()">⬅️ Previous</button>
+                    <button class="btn btn-secondary btn-sm" onclick="nextLedgerPage()">Next ➡️</button>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- Edit Transaction Modal -->
+    <div class="modal-overlay" id="tx-edit-modal">
+        <div class="modal-content" style="max-width: 580px;">
+            <h3 style="color: var(--primary); margin-bottom: 1rem;">✏️ Edit Transaction</h3>
+            <input type="hidden" id="txm-id">
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+                <div class="form-group"><label>Client Code:</label><input type="text" id="txm-client" required></div>
+                <div class="form-group"><label>Date:</label><input type="date" id="txm-date" required></div>
+                <div class="form-group"><label>Firm Code:</label><input type="text" id="txm-firm" required></div>
+                <div class="form-group"><label>Department Code:</label><input type="text" id="txm-service" required></div>
+                <div class="form-group">
+                    <label>Type:</label>
+                    <select id="txm-type">
+                        <option value="Invoice">Invoice (Debit)</option>
+                        <option value="CreditNote">Credit Note (Credit)</option>
+                        <option value="Collection">Collection (Credit)</option>
+                    </select>
+                </div>
+                <div class="form-group"><label>Ref No:</label><input type="text" id="txm-ref" required></div>
+                <div class="form-group"><label>Amount (RM):</label><input type="number" step="0.01" id="txm-amount" required></div>
+                <div class="form-group"><label>Bank / Account:</label><input type="text" id="txm-bank"></div>
+                <div class="form-group" style="grid-column: span 2;"><label>Particular:</label><input type="text" id="txm-particular"></div>
+                <div class="form-group" style="grid-column: span 2;"><label>Internal Remark:</label><input type="text" id="txm-remark"></div>
+            </div>
+            <div style="display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 0.85rem;">
+                <button class="btn btn-secondary" onclick="document.getElementById('tx-edit-modal').style.display='none'">Cancel</button>
+                <button class="btn btn-primary" onclick="submitEditTx()">💾 Save Changes</button>
+            </div>
+        </div>
+    </div>
+
+    <footer>Billing Desk | Departmental & Master Ledger</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        document.addEventListener("userReady", async () => {
+            const [dRes, cRes] = await Promise.all([apiRequest("/api/departments?scoped=1"), apiRequest("/api/companies")]);
+            if (dRes && dRes.departments) {
+                const sSel = document.getElementById("ledger-service");
+                dRes.departments.forEach(d => {
+                    const o = document.createElement("option");
+                    o.value = d.code; o.text = `${d.code} — ${d.name}`;
+                    sSel.appendChild(o);
+                });
+            }
+            if (cRes && cRes.companies) {
+                const fSel = document.getElementById("ledger-firm");
+                cRes.companies.forEach(c => {
+                    const o = document.createElement("option");
+                    o.value = c.code; o.text = `${c.code} — ${c.name}`;
+                    fSel.appendChild(o);
+                });
+            }
+            loadLedger(true);
+        });
+
+        function openEditTxModal(idx) {
+            const r = currentLedgerRows[idx];
+            if (!r) return;
+            document.getElementById("txm-id").value = r.id;
+            document.getElementById("txm-client").value = r.client_code;
+            document.getElementById("txm-date").value = r.tx_date;
+            document.getElementById("txm-firm").value = r.firm_code;
+            document.getElementById("txm-service").value = r.service_code;
+            document.getElementById("txm-type").value = r.tx_type;
+            document.getElementById("txm-ref").value = r.ref_no;
+            document.getElementById("txm-amount").value = r.tx_type === "Invoice" ? r.dr : r.cr;
+            document.getElementById("txm-bank").value = r.bank_account || "";
+            document.getElementById("txm-particular").value = r.particular || "";
+            document.getElementById("txm-remark").value = r.remark || "";
+            document.getElementById("tx-edit-modal").style.display = "flex";
+        }
+
+        async function submitEditTx() {
+            const txType = document.getElementById("txm-type").value;
+            const amt = parseFloat(document.getElementById("txm-amount").value || "0");
+            const res = await apiRequest("/api/transactions/update", "POST", {
+                id: parseInt(document.getElementById("txm-id").value),
+                client_code: document.getElementById("txm-client").value.trim(),
+                tx_date: document.getElementById("txm-date").value,
+                firm_code: document.getElementById("txm-firm").value.trim().toUpperCase(),
+                service_code: document.getElementById("txm-service").value.trim().toUpperCase(),
+                tx_type: txType,
+                ref_no: document.getElementById("txm-ref").value.trim(),
+                dr: txType === "Invoice" ? amt : 0,
+                cr: txType !== "Invoice" ? amt : 0,
+                bank_account: document.getElementById("txm-bank").value.trim(),
+                particular: document.getElementById("txm-particular").value.trim(),
+                remark: document.getElementById("txm-remark").value.trim()
+            });
+            if (res && res.success) {
+                document.getElementById("tx-edit-modal").style.display = "none";
+                loadLedger();
+            } else {
+                alert(`Error: ${res ? res.error : "Failed"}`);
+            }
+        }
+
+        async function voidTxByIdx(idx) {
+            const r = currentLedgerRows[idx];
+            if (!r) return;
+            const reason = prompt(`Void / Remove transaction ${r.ref_no} (${r.company_name})?\nReason for Audit Trail:`, "Correction / Duplicate");
+            if (reason === null) return;
+            const res = await apiRequest("/api/transactions/void", "POST", { id: r.id, reason });
+            if (res && res.success) loadLedger();
+            else alert(`Error: ${res ? res.error : "Failed"}`);
+        }
+
+        async function restoreTx(txId) {
+            if (!confirm("Restore this voided transaction?")) return;
+            const res = await apiRequest("/api/transactions/restore", "POST", { id: txId });
+            if (res && res.success) loadLedger();
+            else alert(`Error: ${res ? res.error : "Failed"}`);
+        }
+
+        function exportLedgerExcel() {
+            const q = document.getElementById("ledger-search").value;
+            const srv = document.getElementById("ledger-service").value;
+            const firm = document.getElementById("ledger-firm").value;
+            const t = document.getElementById("ledger-type").value;
+            const s = document.getElementById("ledger-start").value;
+            const e = document.getElementById("ledger-end").value;
+            window.location.href = `/api/reports/download-ledger?q=${encodeURIComponent(q)}&service=${encodeURIComponent(srv)}&firm=${encodeURIComponent(firm)}&type=${encodeURIComponent(t)}&start=${s}&end=${e}`;
+        }
+    </script>
+</body>
+</html>

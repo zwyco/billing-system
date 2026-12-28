@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Financial Reports</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports" class="active">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">ADMIN</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <div class="card" style="margin-bottom: 1.3rem;">
+            <div class="card-header">
+                <div>
+                    <h3>Executive Aged Debtors Schedule / 账龄分析总表</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">Consolidated FIFO aging across all firm entities and departments.</p>
+                </div>
+                <div style="display: flex; gap: 0.65rem; align-items: center; flex-wrap: wrap;">
+                    <label style="font-size: 0.83rem; font-weight: 600;">As-At Date:</label>
+                    <input type="date" id="boss-date" style="width: 155px;" onchange="loadBossAgedDebtors()">
+                    <button class="btn btn-success" data-perm="rep_export" onclick="downloadBossReport()">📥 Download Aged Debtors (.xlsx)</button>
+                </div>
+            </div>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th style="width:105px;">Code</th><th>Company Name</th><th style="width:160px;">SSM Reg No</th>
+                            <th class="text-right">Current (0-30)</th><th class="text-right">31 - 60 Days</th>
+                            <th class="text-right">61 - 90 Days</th><th class="text-right">&gt; 90 Days</th>
+                            <th class="text-right">Total Due (RM)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="boss-report-body"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h3>Bank Collection Reconciliation / 各银行收款汇总</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">Payments collected grouped by bank account and firm entity.</p>
+                </div>
+                <div style="display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap;">
+                    <input type="date" id="recon-start" style="width: 150px;" onchange="loadBankRecon()">
+                    <span>to</span>
+                    <input type="date" id="recon-end" style="width: 150px;" onchange="loadBankRecon()">
+                    <button class="btn btn-primary" data-perm="rep_export" onclick="downloadBankRecon()">📥 Download Bank Recon (.xlsx)</button>
+                </div>
+            </div>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr><th>Bank Account / Payment Channel</th><th style="width:120px;">Firm</th><th style="width:140px;" class="text-right">Receipts</th><th style="width:180px;" class="text-right">Total Collected (RM)</th></tr>
+                    </thead>
+                    <tbody id="bank-recon-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <footer>Billing Desk | Financial Reporting Suite</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        document.addEventListener("userReady", () => {
+            document.getElementById("boss-date").value = new Date().toISOString().split("T")[0];
+            loadBossAgedDebtors();
+            loadBankRecon();
+        });
+        function downloadBossReport() {
+            window.location.href = `/api/reports/download-aged-debtors?date=${document.getElementById("boss-date").value}`;
+        }
+        function downloadBankRecon() {
+            window.location.href = `/api/reports/download-bank-recon?start=${document.getElementById("recon-start").value}&end=${document.getElementById("recon-end").value}`;
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Client Master</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients" class="active">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <div class="card">
+            <div class="card-header">
+                <div>
+                    <h3>Unified Client Master / 客户总名录</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">
+                        Shared across all departments. Download the live Excel to edit in bulk, then upload back to preview every Added, Edited, or Removed row before saving!
+                    </p>
+                </div>
+                <div style="display: flex; gap: 0.45rem; flex-wrap: wrap;">
+                    <a href="/api/excel/templates/client-master" data-perm="tpl_download" class="btn btn-secondary btn-sm">📋 Blank Template</a>
+                    <a href="/api/excel/export-client-master" data-perm="clients_export" class="btn btn-secondary btn-sm">📥 Download Live Excel</a>
+                    <button class="btn btn-success btn-sm" data-perm="clients_import" onclick="openSmartExcelModal('CLIENTS', '', () => loadClients())">📤 Upload / Sync Excel</button>
+                    <button class="btn btn-secondary btn-sm" data-perm="clients_columns" onclick="openCustomColsModal()">🧩 Columns</button>
+                    <button class="btn btn-primary btn-sm" data-perm="clients_add" onclick="openAddClientModal()">➕ Add Client</button>
+                </div>
+            </div>
+
+            <div style="margin-bottom: 1.1rem; display: flex; gap: 0.65rem;">
+                <input type="text" id="client-search" placeholder="Search by Code, Company Name, SSM Reg No, Contact Person, PIC, or FYE..." oninput="loadClients(this.value)">
+                <button class="btn btn-secondary" onclick="loadClients(document.getElementById('client-search').value)">🔍 Search</button>
+            </div>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead id="client-table-head"></thead>
+                    <tbody id="client-table-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <!-- Add / Edit Client Modal -->
+    <div class="modal-overlay" id="client-modal">
+        <div class="modal-content">
+            <h3 id="client-modal-title" style="margin-bottom: 1rem; color: var(--primary);">Add New Master Client</h3>
+            <div id="dup-warning-box" style="display:none;background:#FEF3C7;color:#92400E;padding:0.75rem;border-radius:4px;font-size:0.82rem;margin-bottom:1rem;border:1px solid #FDE68A;"></div>
+
+            <div style="display:grid;grid-template-columns:1fr 2fr;gap:0.75rem;">
+                <div class="form-group">
+                    <label>Client Code (Blank = Auto):</label>
+                    <input type="text" id="modal-client-code" placeholder="e.g. C-106">
+                </div>
+                <div class="form-group">
+                    <label>Company Name (*Required):</label>
+                    <input type="text" id="modal-company-name" placeholder="e.g. ABC HOLDINGS SDN BHD" required oninput="checkClientDuplicates()">
+                </div>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+                <div class="form-group">
+                    <label>SSM Reg No (CO. NO. NEW):</label>
+                    <input type="text" id="modal-co-new" placeholder="e.g. 202001012345 (1362665-A)" oninput="checkClientDuplicates()">
+                </div>
+                <div class="form-group">
+                    <label>Attention Person (Attn):</label>
+                    <input type="text" id="modal-attn" placeholder="e.g. Mr. Tan">
+                </div>
+            </div>
+            <div class="form-group">
+                <label>Registered Address:</label>
+                <textarea id="modal-address" rows="2" placeholder="Full billing address..."></textarea>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+                <div class="form-group"><label>Phone:</label><input type="text" id="modal-phone"></div>
+                <div class="form-group"><label>Email:</label><input type="email" id="modal-email"></div>
+            </div>
+
+            <!-- Dynamic Custom Columns Container -->
+            <div id="modal-custom-fields-box"></div>
+
+            <div style="display:flex;justify-content:flex-end;gap:0.65rem;margin-top:1rem;">
+                <button class="btn btn-secondary" onclick="closeClientModal()">Cancel</button>
+                <button class="btn btn-primary" onclick="saveClient()">💾 Save Client</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Custom Columns Manager Modal -->
+    <div class="modal-overlay" id="custom-cols-modal">
+        <div class="modal-content" style="max-width: 580px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;">
+                <h3 style="color:var(--primary);margin:0;">🧩 Client Master Custom Columns</h3>
+                <button type="button" onclick="document.getElementById('custom-cols-modal').style.display='none'" style="background:none;border:none;font-size:1.4rem;cursor:pointer;">&times;</button>
+            </div>
+            <p style="font-size:0.83rem;color:var(--text-muted);margin-bottom:1rem;">
+                Add extra columns for your firm (e.g. <strong>Year End (FYE)</strong>, <strong>Staff PIC</strong>, <strong>Tax File No</strong>, <strong>Director</strong>). Custom columns automatically appear in the web table AND in downloaded/uploaded Excel files!
+            </p>
+
+            <form onsubmit="event.preventDefault(); addNewCustomColumn();" style="display:grid;grid-template-columns:1.5fr 1.5fr auto;gap:0.5rem;align-items:end;background:#F8FAFC;padding:0.85rem;border-radius:6px;border:1px solid var(--border);margin-bottom:1rem;">
+                <div class="form-group" style="margin-bottom:0;">
+                    <label>New Column Title:</label>
+                    <input type="text" id="cc-new-label" placeholder="e.g. Tax File No" required>
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                    <label>Hint / Placeholder:</label>
+                    <input type="text" id="cc-new-hint" placeholder="e.g. C 20889900">
+                </div>
+                <button type="submit" class="btn btn-primary">➕ Add</button>
+            </form>
+
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr>
+                            <th>Column Title</th>
+                            <th>Show in Table</th>
+                            <th class="text-right">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody id="cc-list-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <footer>Billing Desk | Unified Client Master Directory</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        document.addEventListener("userReady", () => loadClients());
+
+        async function openCustomColsModal() {
+            await refreshCustomColsList();
+            document.getElementById("custom-cols-modal").style.display = "flex";
+        }
+
+        async function refreshCustomColsList() {
+            const res = await apiRequest("/api/client-columns?all=1");
+            const tbody = document.getElementById("cc-list-body");
+            if (!res || !res.columns || res.columns.length === 0) {
+                tbody.innerHTML = "<tr><td colspan='3' class='text-center text-muted'>No custom columns yet.</td></tr>";
+                return;
+            }
+            tbody.innerHTML = res.columns.map(c => `
+                <tr>
+                    <td><strong>${escapeHtml(c.col_label)}</strong> <small class="text-muted">(${escapeHtml(c.col_key)})</small></td>
+                    <td>
+                        <input type="checkbox" ${c.show_in_table ? "checked" : ""} onchange="toggleCustomColTable(${c.id}, '${escapeHtml(c.col_label)}', '${escapeHtml(c.placeholder || '')}', this.checked)">
+                    </td>
+                    <td class="text-right">
+                        <button class="btn btn-danger btn-sm" onclick="removeCustomCol(${c.id})">🗑️ Remove</button>
+                    </td>
+                </tr>
+            `).join("");
+        }
+
+        async function addNewCustomColumn() {
+            const lbl = document.getElementById("cc-new-label").value.trim();
+            const hint = document.getElementById("cc-new-hint").value.trim();
+            if (!lbl) return;
+            const res = await apiRequest("/api/client-columns", "POST", { col_label: lbl, placeholder: hint, show_in_table: true });
+            if (res && res.success) {
+                document.getElementById("cc-new-label").value = "";
+                document.getElementById("cc-new-hint").value = "";
+                await refreshCustomColsList();
+                loadClients();
+            } else {
+                alert(res ? res.error : "Failed");
+            }
+        }
+
+        async function toggleCustomColTable(id, col_label, placeholder, show_in_table) {
+            await apiRequest("/api/client-columns", "POST", { id, col_label, placeholder, show_in_table });
+            loadClients();
+        }
+
+        async function removeCustomCol(id) {
+            if (!confirm("Remove this custom column from Client Master display?")) return;
+            await apiRequest("/api/client-columns/delete", "POST", { id });
+            await refreshCustomColsList();
+            loadClients();
+        }
+    </script>
+</body>
+</html>

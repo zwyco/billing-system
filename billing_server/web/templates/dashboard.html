@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Home</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard" class="active">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- 1. STAFF WORKSPACE -->
+        <div class="staff-only" id="staff-workspace">
+            <div class="card" style="margin-bottom: 1.3rem; background: linear-gradient(135deg, #F8FAFC 0%, #EFF6FF 100%); border-left: 5px solid var(--primary);">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                    <div>
+                        <h2 style="color: var(--primary); font-size: 1.28rem; margin-bottom: 0.2rem;">
+                            👤 Daily Workspace / 每日账务与客户工作台
+                        </h2>
+                        <p style="font-size: 0.85rem; color: var(--text-muted); margin: 0;">
+                            Look up any client in the unified Master List, record or upload Excel sheets with Smart Change Preview, or adjust your screen text size in Settings.
+                        </p>
+                    </div>
+                    <a href="/settings" class="btn btn-secondary btn-sm">🖥️ Text Size & My PIN</a>
+                </div>
+            </div>
+
+            <div class="grid-3">
+                <div class="card">
+                    <div class="metric-label">Master Clients / 客户总数</div>
+                    <div class="metric-value font-mono" id="staff-client-count">0</div>
+                    <small class="text-muted">Shared Multi-Department Directory</small>
+                </div>
+                <div class="card">
+                    <div class="metric-label">My Department Folders / 授权部门</div>
+                    <div class="metric-value font-mono" id="staff-dept-scope" style="font-size: 1.25rem; color: var(--primary-dark);">-</div>
+                    <small class="text-muted">Assigned by Administrator</small>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Office Server Date / 系统日期</div>
+                    <div class="metric-value font-mono" id="staff-server-clock" style="font-size: 1.35rem; color: var(--accent);">-</div>
+                    <small style="color: var(--success); font-weight: 600;">CMOS Clock Protected</small>
+                </div>
+            </div>
+
+            <div class="grid-2">
+                <div class="card" data-perm="clients_view" style="border-top: 4px solid #F59E0B; display: flex; flex-direction: column; justify-content: space-between;">
+                    <div>
+                        <h3 style="color: #92400E; margin-bottom: 0.35rem;">👥 Clients Directory</h3>
+                        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 1rem;">
+                            Search company names, SSM registration numbers, FYE, PIC, and addresses across all departments. Download or upload client Excel lists with automatic diff preview.
+                        </p>
+                    </div>
+                    <a href="/clients" class="btn btn-secondary" style="justify-content: center;">👥 Open Clients List</a>
+                </div>
+
+                <div class="card" data-perm-any="tx_add,tx_import" style="border-top: 4px solid #10B981; display: flex; flex-direction: column; justify-content: space-between;">
+                    <div>
+                        <h3 style="color: #065F46; margin-bottom: 0.35rem;">📝 Record Billing & Upload Excel</h3>
+                        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 1rem;">
+                            Key in invoices, credit notes, or payments — or upload your department Excel workbook and review every Added/Edited row before confirming.
+                        </p>
+                    </div>
+                    <a href="/billing" class="btn btn-success" style="justify-content: center;">📝 Open Billing Workspace</a>
+                </div>
+
+                <div class="card" data-perm="stmt_view" style="border-top: 4px solid #8B5CF6; display: flex; flex-direction: column; justify-content: space-between;">
+                    <div>
+                        <h3 style="color: #5B21B6; margin-bottom: 0.35rem;">📄 Statements & Dept Ledger</h3>
+                        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 1rem;">
+                            Preview live client statements with FIFO aging, export formatted `.xlsx` statements, or inspect your department's ledger.
+                        </p>
+                    </div>
+                    <div style="display: flex; gap: 0.5rem;">
+                        <a href="/statements" class="btn btn-primary" style="flex: 1; justify-content: center;">📄 Statements</a>
+                        <a href="/ledger" data-perm="tx_view" class="btn btn-secondary" style="flex: 1; justify-content: center;">📑 Ledger</a>
+                    </div>
+                </div>
+
+                <div class="card" style="border-top: 4px solid #3B82F6; display: flex; flex-direction: column; justify-content: space-between;">
+                    <div>
+                        <h3 style="color: #1E40AF; margin-bottom: 0.35rem;">📂 Files & Templates</h3>
+                        <p style="font-size: 0.84rem; color: var(--text-muted); margin-bottom: 1rem;">
+                            One clean shelf for every blank Excel template, department sheet, sample training file, and offline user manual.
+                        </p>
+                    </div>
+                    <a href="/resources" class="btn btn-primary" style="justify-content: center;">📂 Open Files & Templates</a>
+                </div>
+            </div>
+        </div>
+
+        <!-- 2. ADMIN / BOSS WORKSPACE -->
+        <div class="admin-only" id="admin-workspace">
+            <div class="card" style="margin-bottom: 1.3rem; background: linear-gradient(135deg, #FEF3C7 0%, #FFFBEB 100%); border-left: 5px solid #D97706;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                    <div>
+                        <h2 style="color: #92400E; font-size: 1.28rem; margin-bottom: 0.2rem;">
+                            👑 Partner & Office Overview / 账务与管理总览
+                        </h2>
+                        <p style="font-size: 0.85rem; color: #B45309; margin: 0;">
+                            Consolidated receivables across all firms, 1-click Full Readable Master Excel Databook, and granular staff permissions.
+                        </p>
+                    </div>
+                    <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                        <a href="/api/settings/export-full-databook" class="btn btn-success btn-sm">📗 Download Full Readable Databook (.xlsx)</a>
+                        <a href="/reports" class="btn btn-primary btn-sm">📈 Reports</a>
+                        <a href="/settings" class="btn btn-warning btn-sm">⚙️ Users & Settings</a>
+                    </div>
+                </div>
+            </div>
+
+            <div class="grid-4">
+                <div class="card">
+                    <div class="metric-label">Total Outstanding / 应收总额</div>
+                    <div class="metric-value font-mono" id="grand-bal" style="color: #DC2626;">RM 0.00</div>
+                    <small class="text-muted">Consolidated across all firms</small>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Active Clients / 客户总数</div>
+                    <div class="metric-value font-mono" id="client-count">0</div>
+                    <small class="text-muted">Unified Master Directory</small>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Active Records / 有效账目</div>
+                    <div class="metric-value font-mono" id="tx-count">0</div>
+                    <small class="text-muted">ACID SQLite Ledger</small>
+                </div>
+                <div class="card">
+                    <div class="metric-label">Server Clock Guardian</div>
+                    <div class="metric-value font-mono" style="font-size: 1.35rem; color: var(--accent);" id="server-clock">-</div>
+                    <small id="override-status" style="color: var(--success); font-weight: 700;">CMOS Clock Protected</small>
+                </div>
+            </div>
+
+            <div class="card" style="margin-bottom: 1.3rem;">
+                <div class="card-header">
+                    <h3>Portfolio Aging Distribution / 账龄分布 (FIFO)</h3>
+                </div>
+                <div id="aging-dist-bar"><p class="text-muted">Loading...</p></div>
+            </div>
+
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-header"><h3>Receivables by Firm / 各公司应收汇总</h3></div>
+                    <div class="table-responsive">
+                        <table class="data-table">
+                            <thead>
+                                <tr><th>Firm</th><th class="text-right">Debit (RM)</th><th class="text-right">Credit (RM)</th><th class="text-right">Net Balance (RM)</th></tr>
+                            </thead>
+                            <tbody id="firm-table-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header"><h3>Top Outstanding Clients / 最大欠款客户</h3></div>
+                    <div class="table-responsive">
+                        <table class="data-table">
+                            <thead>
+                                <tr><th>Code</th><th>Company Name</th><th class="text-right">Balance (RM)</th><th></th></tr>
+                            </thead>
+                            <tbody id="top-debtors-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card" style="background: #F8FAFC;">
+                <div class="card-header"><h3>💾 Central Server Storage & Office LAN URL</h3></div>
+                <div id="storage-info-box"></div>
+            </div>
+        </div>
+    </main>
+
+    <footer>Billing Desk | 100% Offline Multi-Department Account System</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        document.addEventListener("DOMContentLoaded", () => loadDashboard());
+    </script>
+</body>
+</html>

@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Settings</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings" class="active">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Admin System Preset Slots Bar (Visible only to Admin) -->
+        <div class="card admin-only" style="margin-bottom: 1.2rem; background: linear-gradient(135deg, #F8FAFC 0%, #EFF6FF 100%); border-left: 5px solid var(--primary);">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                <div>
+                    <h2 style="font-size: 1.18rem; color: var(--primary); margin-bottom: 0.15rem;">👑 Office System Configuration Presets (Slots 1 / 2 / 3)</h2>
+                    <p style="font-size: 0.82rem; color: var(--text-muted); margin: 0;">Save or switch entire company, bank, department & brand setups in 1 click, or restore factory defaults safely.</p>
+                </div>
+                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                    <button class="btn btn-warning btn-sm" onclick="restoreFactoryDefaults()">🔄 Restore System Defaults</button>
+                    <button class="btn btn-success btn-sm" onclick="triggerBackup()">📦 Quick Hot Backup</button>
+                </div>
+            </div>
+            <div id="preset-slots-bar" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 0.8rem; margin-top: 0.9rem;"></div>
+        </div>
+
+        <!-- Tabs Bar: Tab 0 is open to EVERY employee; Tabs 1-4 are Admin-only -->
+        <div class="tabs-bar">
+            <button class="tab-btn active" onclick="switchSettingsTab('personal', this)">🖥️ My Display & PIN (Personal)</button>
+            <button class="tab-btn admin-only" onclick="switchSettingsTab('users', this)">👥 Users & Permission Matrix</button>
+            <button class="tab-btn admin-only" onclick="switchSettingsTab('entities', this)">🏛️ Brand, Companies & Banks</button>
+            <button class="tab-btn admin-only" onclick="switchSettingsTab('depts', this)">📑 Departments</button>
+            <button class="tab-btn admin-only" onclick="switchSettingsTab('security', this)">🛡️ Data Safety, Vault & Import Undo</button>
+        </div>
+
+        <!-- ============================================================== -->
+        <!-- TAB 0: PERSONAL DISPLAY, TEXT SIZE, PRESETS 1/2/3 & MY PIN      -->
+        <!-- ============================================================== -->
+        <div id="tab-personal" class="tab-panel active">
+            <div class="grid-2">
+                <div class="card">
+                    <div class="card-header">
+                        <div>
+                            <h3>🖥️ My Screen Text Size, Spacing & Eye-Care Theme</h3>
+                            <p style="font-size: 0.82rem; color: var(--text-muted);">Personalize how Billing Desk looks on your monitor. Saved individually to your account!</p>
+                        </div>
+                        <button class="btn btn-warning btn-sm" onclick="restoreMyPersonalDefault()">🔄 Restore My Default</button>
+                    </div>
+
+                    <div class="form-group">
+                        <label>1. Text & Button Size / 字体缩放:</label>
+                        <select id="pref-font-scale" onchange="previewPersonalPrefs()">
+                            <option value="92">Compact (92%) — Fit more columns on small screens</option>
+                            <option value="100">Standard (100%) — Default balanced size</option>
+                            <option value="112">Large (112%) — Easier reading</option>
+                            <option value="125">Extra Large (125%) — Senior / Comfort reading</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>2. Table Row Spacing / 表格行距:</label>
+                        <select id="pref-density" onchange="previewPersonalPrefs()">
+                            <option value="comfortable">Comfortable — Standard spacious rows</option>
+                            <option value="compact">Compact High-Density — Show 40% more rows per screen</option>
+                        </select>
+                    </div>
+
+                    <div class="form-group">
+                        <label>3. Screen Color & Eye-Care Mode / 护眼主题:</label>
+                        <select id="pref-theme" onchange="previewPersonalPrefs()">
+                            <option value="clean">Classic Clean White</option>
+                            <option value="warm">Warm Paper (Eye-Care for 8-hour workdays)</option>
+                            <option value="contrast">High Contrast Sharp (Older Windows 7 / Bright Monitors)</option>
+                        </select>
+                    </div>
+
+                    <button class="btn btn-primary" style="width:100%;justify-content:center;margin-bottom:1rem;" onclick="saveMyPersonalPrefs()">💾 Save My Display Settings</button>
+
+                    <!-- Personal Slots 1 / 2 / 3 -->
+                    <div style="border-top: 1px solid var(--border); padding-top: 0.85rem;">
+                        <label style="font-size: 0.82rem; font-weight: 700; color: var(--primary-dark);">My Personal Display Presets (1 / 2 / 3):</label>
+                        <div id="my-personal-slots" style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.5rem; margin-top: 0.45rem;"></div>
+                    </div>
+                </div>
+
+                <!-- Change My PIN -->
+                <div class="card">
+                    <div class="card-header"><h3>🔑 Change My Security PIN / 修改个人密码</h3></div>
+                    <form onsubmit="event.preventDefault(); updateMyOwnPin();">
+                        <div class="form-group">
+                            <label>Current Security PIN:</label>
+                            <input type="password" id="own-pin-curr" required autocomplete="current-password">
+                        </div>
+                        <div class="form-group">
+                            <label>New Security PIN (Min. 4 chars):</label>
+                            <input type="password" id="own-pin-new" required autocomplete="new-password">
+                        </div>
+                        <div class="form-group">
+                            <label>Confirm New PIN:</label>
+                            <input type="password" id="own-pin-conf" required autocomplete="new-password">
+                        </div>
+                        <div id="own-pin-msg" style="display:none;padding:0.65rem;border-radius:5px;margin-bottom:0.85rem;font-size:0.84rem;"></div>
+                        <button type="submit" class="btn btn-primary">🔐 Update My PIN</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <!-- ============================================================== -->
+        <!-- TAB 1 (ADMIN): USERS & PER-MODULE READ/WRITE/DELETE MATRIX      -->
+        <!-- ============================================================== -->
+        <div id="tab-users" class="tab-panel">
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <h3>👥 Staff Accounts & Per-Module Read / Add / Edit / Delete / Excel Permissions</h3>
+                        <p style="font-size: 0.83rem; color: var(--text-muted);">
+                            1 Person = 1 Account. Assign exact Department Folders + separate Read, Add, Edit, Delete, Export, and Import rights per module.
+                        </p>
+                    </div>
+                    <button class="btn btn-primary" onclick="openUserModal(null)">➕ Add Person Account</button>
+                </div>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead>
+                            <tr><th>Username</th><th>Staff ID</th><th>Name</th><th>Status</th><th>Department Folders</th><th>Active Rights</th><th class="text-right">Actions</th></tr>
+                        </thead>
+                        <tbody id="users-table-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- ============================================================== -->
+        <!-- TAB 2 (ADMIN): SYSTEM NAME, COMPANIES & BANK ACCOUNTS           -->
+        <!-- ============================================================== -->
+        <div id="tab-entities" class="tab-panel">
+            <div class="card" style="margin-bottom: 1.25rem;">
+                <div class="card-header"><h3>🏷️ System Display Name & Office Title</h3></div>
+                <div style="display: grid; grid-template-columns: 1fr 1.5fr auto; gap: 0.75rem; align-items: end;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>System Name (Shown in Navbar & Login):</label>
+                        <input type="text" id="cfg-brand-title" placeholder="Billing Desk">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Subtitle:</label>
+                        <input type="text" id="cfg-brand-subtitle" placeholder="Client Accounts & Statements | 客户账务台">
+                    </div>
+                    <button class="btn btn-primary" onclick="saveBrandSettings()">Save Name</button>
+                </div>
+            </div>
+
+            <div class="card" style="margin-bottom: 1.25rem;">
+                <div class="card-header">
+                    <h3>🏛️ Editable Company Entities (Letterheads)</h3>
+                    <button class="btn btn-primary btn-sm" onclick="openCompanyModal(null)">➕ Add Company</button>
+                </div>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead><tr><th>Code</th><th>Legal Name</th><th>Reg No</th><th>Address</th><th>Contact</th><th>Status</th><th class="text-right">Edit</th></tr></thead>
+                        <tbody id="companies-table-body"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card">
+                <div class="card-header">
+                    <h3>🏦 Editable Bank Accounts</h3>
+                    <button class="btn btn-primary btn-sm" onclick="openBankModal(null)">➕ Add Bank</button>
+                </div>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead><tr><th>Firm</th><th>Bank Name</th><th>Account No</th><th>Holder</th><th>Dropdown Label</th><th class="text-right">Actions</th></tr></thead>
+                        <tbody id="banks-table-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- ============================================================== -->
+        <!-- TAB 3 (ADMIN): DEPARTMENTS                                      -->
+        <!-- ============================================================== -->
+        <div id="tab-depts" class="tab-panel">
+            <div class="card">
+                <div class="card-header">
+                    <div>
+                        <h3>📑 Billing Departments & Prefix Rules</h3>
+                        <p style="font-size: 0.83rem; color: var(--text-muted);">Any department added here immediately gets its own Excel workbook in Files & Templates.</p>
+                    </div>
+                    <button class="btn btn-primary" onclick="openDeptModal(null)">➕ Add Department</button>
+                </div>
+                <div class="table-responsive">
+                    <table class="data-table">
+                        <thead><tr><th>Code</th><th>Name</th><th>Firm</th><th>Inv / CN / Col Prefixes</th><th>Mode</th><th>Default Particular</th><th>Status</th><th class="text-right">Edit</th></tr></thead>
+                        <tbody id="dept-table-body"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <!-- ============================================================== -->
+        <!-- TAB 4 (ADMIN): DATA SAFETY, ENCRYPTION, VIEWING & IMPORT UNDO   -->
+        <!-- ============================================================== -->
+        <div id="tab-security" class="tab-panel">
+            <!-- Data Viewability & Integrity Assurance -->
+            <div class="grid-2">
+                <div class="card" style="border-top: 4px solid #10B981;">
+                    <div class="card-header">
+                        <h3>📗 How You View & Verify Your Data Anytime</h3>
+                        <button class="btn btn-secondary btn-sm" onclick="runIntegrityCheck()">🛡️ Verify Tamper Integrity</button>
+                    </div>
+                    <p style="font-size: 0.83rem; color: var(--text-muted); margin-bottom: 0.85rem;">
+                        <strong>Zero Lock-In + Tamper Detection:</strong> Staff PCs connect via LAN HTTP only (never share the data folder on Windows File Sharing). Click below anytime to export 100% of every database table into plain readable Excel, or verify the SHA-256 tamper chain.
+                    </p>
+                    <div id="integrity-result-box" style="margin-bottom: 0.85rem;"></div>
+                    <a href="/api/settings/export-full-databook" class="btn btn-success" style="width:100%;justify-content:center;">
+                        📥 Export 100% Readable Master Databook (.xlsx)
+                    </a>
+                </div>
+
+                <!-- Encrypted Off-Site Vault (.ebak) -->
+                <div class="card" style="border-top: 4px solid #6366F1;">
+                    <div class="card-header"><h3>🔒 Encrypted Off-Site Backup Vault (.ebak)</h3></div>
+                    <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.75rem;">
+                        Taking a backup home on USB or cloud? Encrypt it with a passphrase (<code>PBKDF2-HMAC-SHA256</code>, 200,000 rounds). Nobody can read a single byte without your passphrase!
+                    </p>
+                    <div style="display:flex;gap:0.5rem;margin-bottom:0.85rem;">
+                        <input type="password" id="vault-pass" placeholder="Enter Vault Passphrase (min 6 chars)">
+                        <button class="btn btn-primary" style="white-space:nowrap;" onclick="createEncryptedVault()">🔒 Create .ebak</button>
+                    </div>
+                    <form id="form-decrypt-vault" onsubmit="event.preventDefault(); unlockEncryptedVault();" style="background:#F8FAFC;padding:0.75rem;border-radius:6px;border:1px solid var(--border);">
+                        <label style="font-size:0.78rem;font-weight:700;">🔓 Unlock / Verify an Encrypted .ebak File:</label>
+                        <div style="display:grid;grid-template-columns:1fr 1fr auto;gap:0.45rem;margin-top:0.35rem;align-items:center;">
+                            <input type="file" id="decrypt-file" accept=".ebak" required style="font-size:0.78rem;">
+                            <input type="password" id="decrypt-pass" placeholder="Passphrase" required>
+                            <button type="submit" class="btn btn-secondary btn-sm">Unlock</button>
+                        </div>
+                        <div id="decrypt-msg" style="margin-top:0.45rem;font-size:0.8rem;"></div>
+                    </form>
+                </div>
+            </div>
+
+            <!-- Excel Upload Batch History & 1-Click Undo -->
+            <div class="card" style="margin-bottom: 1.3rem;">
+                <div class="card-header">
+                    <div>
+                        <h3>⏪ Excel Upload History & 1-Click Batch Undo</h3>
+                        <p style="font-size: 0.82rem; color: var(--text-muted);">If a staff member uploaded the wrong Excel file, click <strong>Undo Batch</strong> to cleanly revert added & edited records.</p>
+                    </div>
+                    <button class="btn btn-secondary btn-sm" onclick="loadImportBatches()">🔄 Refresh</button>
+                </div>
+                <div class="table-responsive" style="max-height: 240px; overflow-y: auto;">
+                    <table class="data-table">
+                        <thead><tr><th>Batch</th><th>Time</th><th>Type</th><th>File</th><th>By</th><th>Changes</th><th class="text-right">Undo</th></tr></thead>
+                        <tbody id="batches-table-body"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="grid-2">
+                <!-- Server Data Folder & Rules -->
+                <div class="card">
+                    <div class="card-header"><h3>💾 Server Data Folder, Year & Delete Policy</h3></div>
+                    <div id="settings-storage-details" style="background:#F8FAFC;padding:0.8rem;border-radius:6px;border:1px solid var(--border);font-size:0.82rem;margin-bottom:0.9rem;"></div>
+                    <div class="form-group">
+                        <label>Custom Central Data Folder on Server PC (e.g. <code>D:\BillingData</code>):</label>
+                        <div style="display:flex;gap:0.5rem;">
+                            <input type="text" id="cfg-custom-data-dir" placeholder="Blank = billing_server/data">
+                            <input type="number" id="cfg-server-port" style="width:100px;" value="8888" title="Port">
+                            <button class="btn btn-primary btn-sm" onclick="saveServerFolderConfig()">Save</button>
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label>Year Override:</label>
+                            <div style="display:flex;gap:0.4rem;">
+                                <input type="number" id="setting-override-year" placeholder="Auto">
+                                <button class="btn btn-secondary btn-sm" onclick="setYearOverride()">Set</button>
+                            </div>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label>Delete Mode:</label>
+                            <div style="display:flex;gap:0.4rem;">
+                                <select id="setting-delete-mode">
+                                    <option value="soft_void">Soft-Void (Safe)</option>
+                                    <option value="hard_delete">Hard Delete</option>
+                                </select>
+                                <button class="btn btn-secondary btn-sm" onclick="saveDeletePolicy()">Set</button>
+                            </div>
+                        </div>
+                    </div>
+                    <div style="margin-top:1rem;padding-top:0.8rem;border-top:1px solid var(--border);display:flex;gap:0.45rem;flex-wrap:wrap;">
+                        <button class="btn btn-secondary btn-sm" onclick="manageSampleData('seed_demo_data')">📥 Load Demo Data</button>
+                        <button class="btn btn-warning btn-sm" onclick="manageSampleData('clear_transactions')">🧹 Clear Tx Only</button>
+                        <button class="btn btn-danger btn-sm" onclick="manageSampleData('clear_all_business_data')">🚨 Clean Start (Clear Sample Data)</button>
+                    </div>
+                </div>
+
+                <!-- Backups & Audit -->
+                <div class="card">
+                    <div class="card-header">
+                        <h3>📦 Backup Vaults & Recent Audit Trail</h3>
+                        <button class="btn btn-success btn-sm" id="btn-do-backup" onclick="triggerBackup()">➕ Backup ZIP</button>
+                    </div>
+                    <div class="table-responsive" style="max-height: 150px; overflow-y: auto; margin-bottom: 0.85rem;">
+                        <table class="data-table">
+                            <thead><tr><th>Archive</th><th>Time</th><th class="text-right">Size</th><th class="text-right">Get</th></tr></thead>
+                            <tbody id="backup-table-body"></tbody>
+                        </table>
+                    </div>
+                    <div class="table-responsive" style="max-height: 150px; overflow-y: auto;">
+                        <table class="data-table">
+                            <thead><tr><th>Time</th><th>User</th><th>Action</th><th>Target</th></tr></thead>
+                            <tbody id="audit-table-body"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <!-- ============================================================== -->
+    <!-- USER & PER-MODULE × PER-ACTION PERMISSION MATRIX MODAL          -->
+    <!-- ============================================================== -->
+    <div class="modal-overlay" id="user-modal">
+        <div class="modal-content" style="max-width: 820px;">
+            <h3 id="user-modal-title" style="color: var(--primary); margin-bottom: 0.9rem;">Configure Staff Account & Per-Module Permissions</h3>
+            <input type="hidden" id="um-id">
+
+            <div style="display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 0.7rem;">
+                <div class="form-group"><label>Username (*Login):</label><input type="text" id="um-username" required></div>
+                <div class="form-group"><label>Staff ID (Optional):</label><input type="text" id="um-staff-id" placeholder="e.g. ID-001"></div>
+                <div class="form-group"><label>Full Name / Role Title:</label><input type="text" id="um-display-name" placeholder="e.g. Sarah (AR Dept)"></div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 0.7rem; align-items: end;">
+                <div class="form-group"><label id="um-pin-label">Set / Reset PIN:</label><input type="password" id="um-pin" placeholder="Min 4 chars (blank = keep)"></div>
+                <div class="form-group"><label class="perm-item" style="padding:0.48rem;border:1px solid var(--border);border-radius:4px;width:100%;"><input type="checkbox" id="um-active" checked> Account Active</label></div>
+                <div class="form-group"><label class="perm-item" style="padding:0.48rem;background:#FEF3C7;border:1px solid #F59E0B;border-radius:4px;color:#92400E;font-weight:700;width:100%;"><input type="checkbox" id="um-is-admin" onchange="toggleAdminPermBox()"> 👑 Full Administrator</label></div>
+            </div>
+
+            <div id="um-granular-section">
+                <!-- Quick Role Templates -->
+                <div style="display:flex;gap:0.45rem;flex-wrap:wrap;align-items:center;margin-bottom:0.8rem;">
+                    <span style="font-size:0.8rem;font-weight:700;color:var(--text-muted);">Quick Fill Preset:</span>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="applyMatrixPreset('readonly')">1. Read-Only Clerk</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="applyMatrixPreset('billing_staff')">2. Dept Billing Staff (No Delete)</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="applyMatrixPreset('dept_senior')">3. Dept Senior / Head</button>
+                    <button type="button" class="btn btn-secondary btn-sm" onclick="applyMatrixPreset('partner_view')">4. Partner Viewer (All Reports, Read-Only)</button>
+                </div>
+
+                <!-- 1. Department Folder Access -->
+                <div class="form-group">
+                    <label>📁 1. Allowed Department Folders (Controls which billing folders this person can view/write):</label>
+                    <div style="margin-bottom:0.4rem;display:flex;gap:0.75rem;align-items:center;">
+                        <label class="perm-item" style="font-weight:700;color:var(--primary);"><input type="checkbox" id="um-dept-all" onchange="toggleAllDeptsCheck()"> Grant ALL Departments</label>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="clearDeptChecks()">Clear All</button>
+                    </div>
+                    <div id="um-dept-checkboxes" class="perm-grid"></div>
+                </div>
+
+                <!-- 2. Per-Module Read / Add / Edit / Delete / Export / Import Matrix -->
+                <div class="form-group" style="margin-bottom:0;">
+                    <label>🔐 2. Per-Module Read / Write / Delete / Excel Matrix:</label>
+                    <div class="table-responsive" style="border:1px solid var(--border);border-radius:6px;">
+                        <table class="data-table" style="font-size:0.82rem;">
+                            <thead>
+                                <tr>
+                                    <th>Module</th>
+                                    <th class="text-center">Read / View</th>
+                                    <th class="text-center">Add / Create</th>
+                                    <th class="text-center">Edit</th>
+                                    <th class="text-center">Delete / Void</th>
+                                    <th class="text-center">Download Excel</th>
+                                    <th class="text-center">Upload Excel</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><strong>👥 Client Master</strong></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-clients_view"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-clients_add"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-clients_edit"> <small title="Manage Custom Columns">(<input type="checkbox" id="pm-clients_columns"> Cols)</small></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-clients_delete"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-clients_export"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-clients_import"></td>
+                                </tr>
+                                <tr>
+                                    <td><strong>📝 Billing & Ledger</strong> <small class="text-muted">(In Dept Folders)</small></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-tx_view"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-tx_add"></td>
+                                    <td class="text-center">
+                                        <label title="Edit Own"><input type="checkbox" id="pm-tx_edit_own"> Own</label>
+                                        <label title="Edit Any in Dept" style="margin-left:4px;"><input type="checkbox" id="pm-tx_edit_any"> All</label>
+                                    </td>
+                                    <td class="text-center"><input type="checkbox" id="pm-tx_delete"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-tx_export"></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-tx_import"></td>
+                                </tr>
+                                <tr>
+                                    <td><strong>📄 Client Statements</strong></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-stmt_view"></td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center"><input type="checkbox" id="pm-stmt_export"></td>
+                                    <td class="text-center text-muted">—</td>
+                                </tr>
+                                <tr>
+                                    <td><strong>📂 Blank Templates & Manual</strong></td>
+                                    <td class="text-center">✓</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center"><input type="checkbox" id="pm-tpl_download"></td>
+                                    <td class="text-center text-muted">—</td>
+                                </tr>
+                                <tr>
+                                    <td><strong>📈 Financial Reports</strong> <small class="text-muted">(Aging & Banks)</small></td>
+                                    <td class="text-center"><input type="checkbox" id="pm-rep_view"></td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center text-muted">—</td>
+                                    <td class="text-center"><input type="checkbox" id="pm-rep_export"></td>
+                                    <td class="text-center text-muted">—</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1rem;">
+                <button class="btn btn-secondary" onclick="document.getElementById('user-modal').style.display='none'">Cancel</button>
+                <button class="btn btn-primary" onclick="saveUserAccount()">💾 Save Account & Matrix</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- COMPANY, BANK & DEPT MODALS -->
+    <div class="modal-overlay" id="company-modal">
+        <div class="modal-content" style="max-width: 540px;">
+            <h3 style="color: var(--primary); margin-bottom: 1rem;">Company Entity</h3>
+            <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 0.75rem;">
+                <div class="form-group"><label>Code:</label><input type="text" id="cm-code"></div>
+                <div class="form-group"><label>Legal Name:</label><input type="text" id="cm-name"></div>
+            </div>
+            <div class="form-group"><label>Registration / Firm No:</label><input type="text" id="cm-reg"></div>
+            <div class="form-group"><label>Address:</label><textarea id="cm-addr" rows="2"></textarea></div>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+                <div class="form-group"><label>Phone:</label><input type="text" id="cm-phone"></div>
+                <div class="form-group"><label>Email:</label><input type="text" id="cm-email"></div>
+            </div>
+            <label class="perm-item"><input type="checkbox" id="cm-active" checked> Active</label>
+            <div style="display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1rem;">
+                <button class="btn btn-secondary" onclick="document.getElementById('company-modal').style.display='none'">Cancel</button>
+                <button class="btn btn-primary" onclick="saveCompany()">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="bank-modal">
+        <div class="modal-content" style="max-width: 520px;">
+            <h3 style="color: var(--primary); margin-bottom: 1rem;">Bank Account</h3>
+            <input type="hidden" id="bm-id">
+            <div style="display: grid; grid-template-columns: 1fr 2fr; gap: 0.75rem;">
+                <div class="form-group"><label>Firm Code:</label><input type="text" id="bm-firm" value="CO1"></div>
+                <div class="form-group"><label>Bank Name:</label><input type="text" id="bm-bank"></div>
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+                <div class="form-group"><label>Account No:</label><input type="text" id="bm-accno"></div>
+                <div class="form-group"><label>Holder Name:</label><input type="text" id="bm-holder"></div>
+            </div>
+            <div class="form-group"><label>Dropdown Label:</label><input type="text" id="bm-label"></div>
+            <div style="display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1rem;">
+                <button class="btn btn-secondary" onclick="document.getElementById('bank-modal').style.display='none'">Cancel</button>
+                <button class="btn btn-primary" onclick="saveBank()">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="modal-overlay" id="dept-modal">
+        <div class="modal-content" style="max-width: 560px;">
+            <h3 style="color: var(--primary); margin-bottom: 1rem;">Billing Department</h3>
+            <div style="display: grid; grid-template-columns: 1fr 2fr 1fr; gap: 0.75rem;">
+                <div class="form-group"><label>Code:</label><input type="text" id="dm-code"></div>
+                <div class="form-group"><label>Name:</label><input type="text" id="dm-name"></div>
+                <div class="form-group"><label>Firm:</label><input type="text" id="dm-firm" value="CO1"></div>
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0.75rem;">
+                <div class="form-group"><label>Inv Prefix:</label><input type="text" id="dm-pfx-inv"></div>
+                <div class="form-group"><label>CN Prefix:</label><input type="text" id="dm-pfx-cn"></div>
+                <div class="form-group"><label>Col Prefix:</label><input type="text" id="dm-pfx-col"></div>
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;">
+                <div class="form-group">
+                    <label>Numbering Mode:</label>
+                    <select id="dm-mode"><option value="YYYYMM_2">YYYYMM_2</option><option value="PURE_8">PURE_8</option></select>
+                </div>
+                <div class="form-group"><label>Default Particular:</label><input type="text" id="dm-desc"></div>
+            </div>
+            <label class="perm-item"><input type="checkbox" id="dm-active" checked> Active</label>
+            <div style="display: flex; justify-content: flex-end; gap: 0.6rem; margin-top: 1rem;">
+                <button class="btn btn-secondary" onclick="document.getElementById('dept-modal').style.display='none'">Cancel</button>
+                <button class="btn btn-primary" onclick="saveDepartment()">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <footer>Billing Desk | Personal & Administrative Settings</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        let allUsersList = [], allCompaniesList = [], allBanksList = [], allDeptsList = [];
+        const MATRIX_KEYS = [
+            "clients_view", "clients_add", "clients_edit", "clients_delete", "clients_export", "clients_import", "clients_columns",
+            "tx_view", "tx_add", "tx_edit_own", "tx_edit_any", "tx_delete", "tx_export", "tx_import",
+            "stmt_view", "stmt_export", "tpl_download", "rep_view", "rep_export"
+        ];
+
+        function switchSettingsTab(tabName, btn) {
+            document.querySelectorAll(".tab-panel").forEach(p => p.classList.remove("active"));
+            document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+            document.getElementById(`tab-${tabName}`).classList.add("active");
+            if (btn) btn.classList.add("active");
+        }
+
+        document.addEventListener("userReady", async () => {
+            initPersonalSettingsUI();
+            if (currentUser && currentUser.is_admin) {
+                await Promise.all([
+                    loadPresets(), loadDepartments(), loadUsers(), loadCompanies(),
+                    loadBanks(), loadStorageAndPolicies(), loadImportBatches(), loadBackups(), loadAuditLogs()
+                ]);
+            }
+        });
+
+        // --- TAB 0: PERSONAL SETTINGS (EVERY EMPLOYEE) ---
+        function initPersonalSettingsUI() {
+            const p = (currentUser && currentUser.preferences) || { font_scale: "100", density: "comfortable", theme: "clean", slots: {} };
+            document.getElementById("pref-font-scale").value = p.font_scale || "100";
+            document.getElementById("pref-density").value = p.density || "comfortable";
+            document.getElementById("pref-theme").value = p.theme || "clean";
+            renderMyPersonalSlots(p.slots || {});
+        }
+
+        function previewPersonalPrefs() {
+            applyVisualPreferences({
+                font_scale: document.getElementById("pref-font-scale").value,
+                density: document.getElementById("pref-density").value,
+                theme: document.getElementById("pref-theme").value,
+            });
+        }
+
+        function renderMyPersonalSlots(slots) {
+            const box = document.getElementById("my-personal-slots");
+            box.innerHTML = [1, 2, 3].map(n => {
+                const s = slots[String(n)];
+                return `
+                <div style="background:#F8FAFC;border:1px solid var(--border);padding:0.55rem;border-radius:6px;text-align:center;">
+                    <div style="font-size:0.78rem;font-weight:700;">Slot ${n}</div>
+                    <div style="font-size:0.72rem;color:var(--text-muted);margin-bottom:0.4rem;">${s ? `${s.font_scale}% / ${s.theme}` : "Empty"}</div>
+                    <div style="display:flex;gap:0.25rem;justify-content:center;">
+                        <button class="btn btn-primary btn-sm" onclick="saveMyPersonalSlot(${n})">Save</button>
+                        ${s ? `<button class="btn btn-secondary btn-sm" onclick="loadMyPersonalSlot(${n})">Load</button>` : ""}
+                    </div>
+                </div>`;
+            }).join("");
+        }
+
+        async function saveMyPersonalPrefs() {
+            const res = await apiRequest("/api/user/preferences", "POST", {
+                action: "save",
+                font_scale: document.getElementById("pref-font-scale").value,
+                density: document.getElementById("pref-density").value,
+                theme: document.getElementById("pref-theme").value,
+            });
+            if (res && res.success) {
+                currentUser.preferences = res.preferences;
+                applyVisualPreferences(res.preferences);
+                alert("Your personal display settings are saved!");
+            }
+        }
+
+        async function saveMyPersonalSlot(slot) {
+            const res = await apiRequest("/api/user/preferences", "POST", {
+                action: "save_slot", slot,
+                font_scale: document.getElementById("pref-font-scale").value,
+                density: document.getElementById("pref-density").value,
+                theme: document.getElementById("pref-theme").value,
+            });
+            if (res && res.success) {
+                currentUser.preferences = res.preferences;
+                renderMyPersonalSlots(res.preferences.slots || {});
+            }
+        }
+
+        async function loadMyPersonalSlot(slot) {
+            const res = await apiRequest("/api/user/preferences", "POST", { action: "load_slot", slot });
+            if (res && res.success) {
+                currentUser.preferences = res.preferences;
+                applyVisualPreferences(res.preferences);
+                initPersonalSettingsUI();
+            }
+        }
+
+        async function restoreMyPersonalDefault() {
+            const res = await apiRequest("/api/user/preferences", "POST", { action: "restore_default" });
+            if (res && res.success) {
+                currentUser.preferences = res.preferences;
+                applyVisualPreferences(res.preferences);
+                initPersonalSettingsUI();
+            }
+        }
+
+        async function updateMyOwnPin() {
+            const curr = document.getElementById("own-pin-curr").value;
+            const nw = document.getElementById("own-pin-new").value;
+            const cf = document.getElementById("own-pin-conf").value;
+            const msg = document.getElementById("own-pin-msg");
+            msg.style.display = "block";
+            if (nw.length < 4 || nw !== cf) {
+                msg.style.background = "#FEE2E2"; msg.style.color = "#991B1B";
+                msg.innerText = "New PIN must be at least 4 characters and match confirmation.";
+                return;
+            }
+            const res = await apiRequest("/api/settings/change-pin", "POST", {
+                username: currentUser.username, current_password: curr, new_password: nw
+            });
+            if (res && res.success) {
+                msg.style.background = "#DCFCE7"; msg.style.color = "#166534";
+                msg.innerText = res.message;
+                document.getElementById("own-pin-curr").value = "";
+                document.getElementById("own-pin-new").value = "";
+                document.getElementById("own-pin-conf").value = "";
+            } else {
+                msg.style.background = "#FEE2E2"; msg.style.color = "#991B1B";
+                msg.innerText = res ? res.error : "Failed";
+            }
+        }
+
+        // --- ADMIN PRESETS 1 / 2 / 3 ---
+        async function loadPresets() {
+            const res = await apiRequest("/api/settings/presets");
+            const bar = document.getElementById("preset-slots-bar");
+            if (!res || !res.slots || !bar) return;
+            bar.innerHTML = res.slots.map(s => `
+                <div style="background:white;border:1px solid ${s.is_saved ? '#93C5FD' : 'var(--border)'};padding:0.7rem 0.9rem;border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
+                    <div>
+                        <div style="font-size:0.82rem;font-weight:700;">💾 Slot ${s.slot}: <span style="color:var(--primary);">${escapeHtml(s.label)}</span></div>
+                        <div style="font-size:0.73rem;color:var(--text-muted);">${s.is_saved ? `Saved ${escapeHtml(s.saved_at)}` : "Empty"}</div>
+                    </div>
+                    <div style="display:flex;gap:0.35rem;">
+                        <button class="btn btn-primary btn-sm" onclick="savePresetSlot(${s.slot}, '${escapeHtml(s.is_saved ? s.label : 'Office Preset ' + s.slot)}')">Save ${s.slot}</button>
+                        ${s.is_saved ? `<button class="btn btn-secondary btn-sm" onclick="loadPresetSlot(${s.slot})">Load</button>` : ""}
+                    </div>
+                </div>`).join("");
+        }
+
+        async function savePresetSlot(slot, curLabel) {
+            const lbl = prompt(`Save current System Settings into Slot ${slot}:`, curLabel);
+            if (lbl === null) return;
+            const res = await apiRequest("/api/settings/presets/save", "POST", { slot, label: lbl });
+            if (res && res.success) loadPresets();
+        }
+
+        async function loadPresetSlot(slot) {
+            if (!confirm(`Load System Preset Slot ${slot}?`)) return;
+            const res = await apiRequest("/api/settings/presets/load", "POST", { slot });
+            if (res && res.success) location.reload();
+        }
+
+        async function restoreFactoryDefaults() {
+            if (!confirm("Restore system Companies, Banks, Departments & Brand Name to Factory Defaults? (Client & Transaction records remain untouched)")) return;
+            const res = await apiRequest("/api/settings/restore-defaults", "POST", {});
+            if (res && res.success) location.reload();
+        }
+
+        // --- TAB 1: USERS & PER-MODULE MATRIX ---
+        async function loadUsers() {
+            const res = await apiRequest("/api/users");
+            if (!res || !res.users) return;
+            allUsersList = res.users;
+            document.getElementById("users-table-body").innerHTML = allUsersList.map((u, idx) => {
+                const p = u.permissions || {};
+                const activeCount = MATRIX_KEYS.filter(k => p[k]).length;
+                const deptBadge = u.is_admin || u.allowed_services === "ALL"
+                    ? `<span class="badge badge-col">ALL DEPTS</span>`
+                    : (u.allowed_services ? u.allowed_services.split(",").map(s => `<span class="badge badge-inv" style="margin-right:2px;">${escapeHtml(s)}</span>`).join("") : `<span class="badge badge-warn">NONE</span>`);
+                return `
+                <tr>
+                    <td><strong>${escapeHtml(u.username)}</strong> ${u.is_admin ? '<span class="badge badge-warn">👑 ADMIN</span>' : ''}</td>
+                    <td class="font-mono">${escapeHtml(u.staff_id || "-")}</td>
+                    <td>${escapeHtml(u.display_name)}</td>
+                    <td>${u.is_active ? '<span style="color:var(--success);font-weight:700;">● Active</span>' : '<span style="color:var(--danger);">○ Disabled</span>'}</td>
+                    <td>${deptBadge}</td>
+                    <td style="font-size:0.78rem;">${u.is_admin ? "Full Admin Control" : `${activeCount} / ${MATRIX_KEYS.length} permissions enabled`}</td>
+                    <td class="text-right" style="white-space:nowrap;">
+                        <button class="btn btn-primary btn-sm" onclick="openUserModal(${idx})">⚙️ Matrix / Edit</button>
+                        ${!u.is_admin ? `<button class="btn btn-danger btn-sm" onclick="deleteUserAccount(${u.id}, '${escapeHtml(u.username)}')">🗑️</button>` : ""}
+                    </td>
+                </tr>`;
+            }).join("");
+        }
+
+        function applyMatrixPreset(preset) {
+            const presets = {
+                readonly: ["clients_view", "tpl_download"],
+                billing_staff: ["clients_view", "clients_add", "clients_export", "tx_view", "tx_add", "tx_edit_own", "tx_export", "tx_import", "stmt_view", "stmt_export", "tpl_download"],
+                dept_senior: ["clients_view", "clients_add", "clients_edit", "clients_export", "clients_import", "tx_view", "tx_add", "tx_edit_own", "tx_edit_any", "tx_delete", "tx_export", "tx_import", "stmt_view", "stmt_export", "tpl_download"],
+                partner_view: ["clients_view", "clients_export", "tx_view", "tx_export", "stmt_view", "stmt_export", "tpl_download", "rep_view", "rep_export"]
+            };
+            const onSet = new Set(presets[preset] || []);
+            MATRIX_KEYS.forEach(k => {
+                const el = document.getElementById(`pm-${k}`);
+                if (el) el.checked = onSet.has(k);
+            });
+        }
+
+        function renderDeptCheckboxes(selectedList = []) {
+            document.getElementById("um-dept-checkboxes").innerHTML = allDeptsList.map(d => `
+                <label class="perm-item"><input type="checkbox" name="um-dept-code" value="${escapeHtml(d.code)}" ${selectedList.includes(d.code) ? "checked" : ""}> <strong>${escapeHtml(d.code)}</strong> — ${escapeHtml(d.name)}</label>
+            `).join("");
+        }
+        function toggleAdminPermBox() { document.getElementById("um-granular-section").style.display = document.getElementById("um-is-admin").checked ? "none" : "block"; }
+        function toggleAllDeptsCheck() {
+            const allChecked = document.getElementById("um-dept-all").checked;
+            document.querySelectorAll("input[name='um-dept-code']").forEach(cb => { cb.checked = allChecked; cb.disabled = allChecked; });
+        }
+        function clearDeptChecks() {
+            document.getElementById("um-dept-all").checked = false;
+            document.querySelectorAll("input[name='um-dept-code']").forEach(cb => { cb.checked = false; cb.disabled = false; });
+        }
+
+        function openUserModal(idx) {
+            const u = idx !== null ? allUsersList[idx] : null;
+            document.getElementById("um-id").value = u ? u.id : "";
+            document.getElementById("um-username").value = u ? u.username : "";
+            document.getElementById("um-staff-id").value = u ? (u.staff_id || "") : "";
+            document.getElementById("um-display-name").value = u ? u.display_name : "";
+            document.getElementById("um-pin").value = "";
+            document.getElementById("um-active").checked = u ? u.is_active : true;
+            document.getElementById("um-is-admin").checked = u ? u.is_admin : false;
+
+            const isAllDepts = u ? u.allowed_services === "ALL" : false;
+            const selDepts = u && u.allowed_services && u.allowed_services !== "ALL" ? u.allowed_services.split(",") : [];
+            renderDeptCheckboxes(selDepts);
+            document.getElementById("um-dept-all").checked = isAllDepts;
+            if (isAllDepts) toggleAllDeptsCheck();
+
+            if (u && u.permissions) {
+                MATRIX_KEYS.forEach(k => {
+                    const el = document.getElementById(`pm-${k}`);
+                    if (el) el.checked = Boolean(u.permissions[k]);
+                });
+            } else {
+                applyMatrixPreset("readonly");
+            }
+            toggleAdminPermBox();
+            document.getElementById("user-modal").style.display = "flex";
+        }
+
+        async function saveUserAccount() {
+            const idVal = document.getElementById("um-id").value;
+            const isAdm = document.getElementById("um-is-admin").checked;
+            const allowedServices = (isAdm || document.getElementById("um-dept-all").checked)
+                ? "ALL"
+                : Array.from(document.querySelectorAll("input[name='um-dept-code']:checked")).map(cb => cb.value).join(",");
+            const perms = {};
+            MATRIX_KEYS.forEach(k => {
+                const el = document.getElementById(`pm-${k}`);
+                perms[k] = el ? el.checked : false;
+            });
+
+            const res = await apiRequest("/api/users", "POST", {
+                id: idVal ? parseInt(idVal) : null,
+                username: document.getElementById("um-username").value.trim(),
+                staff_id: document.getElementById("um-staff-id").value.trim(),
+                display_name: document.getElementById("um-display-name").value.trim(),
+                new_pin: document.getElementById("um-pin").value.trim(),
+                is_active: document.getElementById("um-active").checked,
+                is_admin: isAdm,
+                allowed_services: allowedServices,
+                permissions: perms
+            });
+            if (res && res.success) {
+                document.getElementById("user-modal").style.display = "none";
+                loadUsers();
+            } else {
+                alert(`Error: ${res ? res.error : "Failed"}`);
+            }
+        }
+
+        async function deleteUserAccount(uid, uname) {
+            if (!confirm(`Delete account '${uname}'?`)) return;
+            const res = await apiRequest("/api/users/delete", "POST", { id: uid });
+            if (res && res.success) loadUsers();
+        }
+
+        // --- TAB 2: BRAND, COMPANIES & BANKS ---
+        async function saveBrandSettings() {
+            const t = document.getElementById("cfg-brand-title").value.trim();
+            const s = document.getElementById("cfg-brand-subtitle").value.trim();
+            const res = await apiRequest("/api/settings/general", "POST", { brand_title: t, brand_subtitle: s });
+            if (res && res.success) {
+                currentBrand = { brand_title: res.general.brand_title, brand_subtitle: res.general.brand_subtitle };
+                applyBrandHeader();
+                alert("System Name updated!");
+            }
+        }
+
+        async function loadCompanies() {
+            const res = await apiRequest("/api/companies?all=1");
+            if (!res || !res.companies) return;
+            allCompaniesList = res.companies;
+            document.getElementById("companies-table-body").innerHTML = allCompaniesList.map((c, idx) => `
+                <tr><td><strong>${escapeHtml(c.code)}</strong></td><td><strong>${escapeHtml(c.name)}</strong></td><td>${escapeHtml(c.reg_no || "-")}</td><td style="font-size:0.78rem;max-width:240px;">${escapeHtml(c.address || "-")}</td><td style="font-size:0.78rem;">${escapeHtml(c.phone || "")}<br>${escapeHtml(c.email || "")}</td><td>${c.is_active ? "Active" : "Hidden"}</td><td class="text-right"><button class="btn btn-secondary btn-sm" onclick="openCompanyModal(${idx})">✏️</button></td></tr>
+            `).join("");
+        }
+        function openCompanyModal(idx) {
+            const c = idx !== null ? allCompaniesList[idx] : null;
+            document.getElementById("cm-code").value = c ? c.code : ""; document.getElementById("cm-code").readOnly = Boolean(c);
+            document.getElementById("cm-name").value = c ? c.name : ""; document.getElementById("cm-reg").value = c ? (c.reg_no || "") : "";
+            document.getElementById("cm-addr").value = c ? (c.address || "") : ""; document.getElementById("cm-phone").value = c ? (c.phone || "") : "";
+            document.getElementById("cm-email").value = c ? (c.email || "") : ""; document.getElementById("cm-active").checked = c ? Boolean(c.is_active) : true;
+            document.getElementById("company-modal").style.display = "flex";
+        }
+        async function saveCompany() {
+            const res = await apiRequest("/api/companies", "POST", {
+                code: document.getElementById("cm-code").value.trim().toUpperCase(),
+                name: document.getElementById("cm-name").value.trim(), reg_no: document.getElementById("cm-reg").value.trim(),
+                address: document.getElementById("cm-addr").value.trim(), phone: document.getElementById("cm-phone").value.trim(),
+                email: document.getElementById("cm-email").value.trim(), is_active: document.getElementById("cm-active").checked ? 1 : 0
+            });
+            if (res && res.success) { document.getElementById("company-modal").style.display = "none"; loadCompanies(); }
+        }
+
+        async function loadBanks() {
+            const res = await apiRequest("/api/banks?all=1");
+            if (!res || !res.banks) return;
+            allBanksList = res.banks;
+            document.getElementById("banks-table-body").innerHTML = allBanksList.map((b, idx) => `
+                <tr><td><span class="badge badge-inv">${escapeHtml(b.firm_code)}</span></td><td><strong>${escapeHtml(b.bank_name)}</strong></td><td class="font-mono">${escapeHtml(b.account_no)}</td><td>${escapeHtml(b.account_name || "-")}</td><td><code>${escapeHtml(b.label)}</code></td><td class="text-right"><button class="btn btn-secondary btn-sm" onclick="openBankModal(${idx})">✏️</button> <button class="btn btn-danger btn-sm" onclick="deleteBank(${b.id})">🗑️</button></td></tr>
+            `).join("");
+        }
+        function openBankModal(idx) {
+            const b = idx !== null ? allBanksList[idx] : null;
+            document.getElementById("bm-id").value = b ? b.id : ""; document.getElementById("bm-firm").value = b ? b.firm_code : "CO1";
+            document.getElementById("bm-bank").value = b ? b.bank_name : ""; document.getElementById("bm-accno").value = b ? b.account_no : "";
+            document.getElementById("bm-holder").value = b ? (b.account_name || "") : ""; document.getElementById("bm-label").value = b ? b.label : "";
+            document.getElementById("bank-modal").style.display = "flex";
+        }
+        async function saveBank() {
+            const idVal = document.getElementById("bm-id").value;
+            const res = await apiRequest("/api/banks", "POST", {
+                id: idVal ? parseInt(idVal) : null, firm_code: document.getElementById("bm-firm").value.trim().toUpperCase(),
+                bank_name: document.getElementById("bm-bank").value.trim(), account_no: document.getElementById("bm-accno").value.trim(),
+                account_name: document.getElementById("bm-holder").value.trim(), label: document.getElementById("bm-label").value.trim(), is_active: 1
+            });
+            if (res && res.success) { document.getElementById("bank-modal").style.display = "none"; loadBanks(); }
+        }
+        async function deleteBank(id) {
+            if (!confirm("Delete bank account?")) return;
+            await apiRequest("/api/banks/delete", "POST", { id }); loadBanks();
+        }
+
+        // --- TAB 3: DEPARTMENTS ---
+        async function loadDepartments() {
+            const res = await apiRequest("/api/departments?all=1");
+            if (!res || !res.departments) return;
+            allDeptsList = res.departments;
+            document.getElementById("dept-table-body").innerHTML = allDeptsList.map((d, idx) => `
+                <tr><td><strong>${escapeHtml(d.code)}</strong></td><td><strong>${escapeHtml(d.name)}</strong></td><td><span class="badge badge-inv">${escapeHtml(d.firm_code)}</span></td><td class="font-mono" style="font-size:0.78rem;">${escapeHtml(d.ref_prefix_inv || "")} / ${escapeHtml(d.ref_prefix_cn || "")} / ${escapeHtml(d.ref_prefix_col || "")}</td><td>${escapeHtml(d.ref_mode)}</td><td>${escapeHtml(d.default_particular || "-")}</td><td>${d.is_active ? "Active" : "Hidden"}</td><td class="text-right"><button class="btn btn-secondary btn-sm" onclick="openDeptModal(${idx})">✏️</button></td></tr>
+            `).join("");
+        }
+        function openDeptModal(idx) {
+            const d = idx !== null ? allDeptsList[idx] : null;
+            document.getElementById("dm-code").value = d ? d.code : ""; document.getElementById("dm-code").readOnly = Boolean(d);
+            document.getElementById("dm-name").value = d ? d.name : ""; document.getElementById("dm-firm").value = d ? d.firm_code : "CO1";
+            document.getElementById("dm-pfx-inv").value = d ? (d.ref_prefix_inv || "") : ""; document.getElementById("dm-pfx-cn").value = d ? (d.ref_prefix_cn || "") : "";
+            document.getElementById("dm-pfx-col").value = d ? (d.ref_prefix_col || "") : ""; document.getElementById("dm-mode").value = d ? (d.ref_mode || "YYYYMM_2") : "YYYYMM_2";
+            document.getElementById("dm-desc").value = d ? (d.default_particular || "") : ""; document.getElementById("dm-active").checked = d ? Boolean(d.is_active) : true;
+            document.getElementById("dept-modal").style.display = "flex";
+        }
+        async function saveDepartment() {
+            const code = document.getElementById("dm-code").value.trim().toUpperCase();
+            const res = await apiRequest("/api/departments", "POST", {
+                code, name: document.getElementById("dm-name").value.trim(), firm_code: document.getElementById("dm-firm").value.trim().toUpperCase(),
+                ref_prefix_inv: document.getElementById("dm-pfx-inv").value.trim().toUpperCase() || `${code}-`,
+                ref_prefix_cn: document.getElementById("dm-pfx-cn").value.trim().toUpperCase() || `${code}CN-`,
+                ref_prefix_col: document.getElementById("dm-pfx-col").value.trim().toUpperCase() || `${code}C-`,
+                ref_mode: document.getElementById("dm-mode").value, default_particular: document.getElementById("dm-desc").value.trim(),
+                is_active: document.getElementById("dm-active").checked ? 1 : 0
+            });
+            if (res && res.success) { document.getElementById("dept-modal").style.display = "none"; loadDepartments(); }
+        }
+
+        // --- TAB 4: DATA SAFETY, ENCRYPTED VAULTS, INTEGRITY & IMPORT UNDO ---
+        async function runIntegrityCheck() {
+            const box = document.getElementById("integrity-result-box");
+            box.innerHTML = "⏳ Verifying SQLite pages & SHA-256 Audit Chain...";
+            const res = await apiRequest("/api/settings/verify-integrity");
+            if (res && res.integrity) {
+                const ig = res.integrity;
+                if (ig.healthy) {
+                    box.innerHTML = `<div style="background:#DCFCE7;border:1px solid #86EFAC;color:#166534;padding:0.65rem;border-radius:5px;font-size:0.82rem;">✅ <strong>100% Intact & Untampered:</strong> SQLite Integrity = <code>${escapeHtml(ig.sqlite_integrity)}</code> | Verified <strong>${ig.audit_records_verified}</strong> SHA-256 hash-chain audit blocks with zero tampering!</div>`;
+                } else {
+                    box.innerHTML = `<div style="background:#FEE2E2;color:#991B1B;padding:0.65rem;border-radius:5px;font-size:0.82rem;">🚨 <strong>Tamper / Corruption Alert:</strong> ${ig.tamper_warnings.map(escapeHtml).join(", ")}</div>`;
+                }
+            }
+        }
+
+        async function createEncryptedVault() {
+            const pass = document.getElementById("vault-pass").value;
+            if (!pass || pass.length < 6) { alert("Passphrase must be at least 6 characters."); return; }
+            const res = await apiRequest("/api/settings/encrypted-backup", "POST", { passphrase: pass });
+            if (res && res.success) {
+                document.getElementById("vault-pass").value = "";
+                await loadBackups();
+                window.location.href = `/api/settings/backups/download?file=${encodeURIComponent(res.filename)}`;
+            } else {
+                alert(res ? res.error : "Failed");
+            }
+        }
+
+        async function unlockEncryptedVault() {
+            const fInput = document.getElementById("decrypt-file");
+            const pass = document.getElementById("decrypt-pass").value;
+            const msg = document.getElementById("decrypt-msg");
+            if (!fInput.files.length) return;
+            const fd = new FormData();
+            fd.append("file", fInput.files[0]);
+            fd.append("passphrase", pass);
+            const res = await apiRequest("/api/settings/decrypt-vault", "POST", fd);
+            if (res && res.success) {
+                msg.innerHTML = `<span style="color:var(--success);font-weight:700;">✅ ${escapeHtml(res.message)}</span> <a href="/api/settings/backups/download?file=${encodeURIComponent(res.decrypted_filename)}" class="btn btn-success btn-sm">📥 Download Unlocked ZIP</a>`;
+                loadBackups();
+            } else {
+                msg.innerHTML = `<span style="color:var(--danger);font-weight:700;">❌ ${escapeHtml(res ? res.error : "Failed")}</span>`;
+            }
+        }
+
+        async function loadImportBatches() {
+            const res = await apiRequest("/api/import-batches");
+            const tbody = document.getElementById("batches-table-body");
+            if (!res || !res.batches || res.batches.length === 0) {
+                tbody.innerHTML = "<tr><td colspan='7' class='text-center text-muted'>No Excel uploads recorded yet.</td></tr>";
+                return;
+            }
+            tbody.innerHTML = res.batches.map(b => `
+                <tr>
+                    <td><strong>#${b.id}</strong></td>
+                    <td style="font-size:0.76rem;">${escapeHtml((b.created_at || "").replace("T", " ").slice(0, 19))}</td>
+                    <td><span class="badge badge-inv">${escapeHtml(b.batch_type)}</span></td>
+                    <td>${escapeHtml(b.filename)}</td>
+                    <td>${escapeHtml(b.username)}</td>
+                    <td style="font-size:0.78rem;">+${b.added_count} / ~${b.edited_count} / -${b.deleted_count}</td>
+                    <td class="text-right">
+                        ${b.is_undone ? `<span class="badge badge-warn">Undone by ${escapeHtml(b.undone_by)}</span>` : `<button class="btn btn-danger btn-sm" onclick="undoImportBatch(${b.id})">⏪ Undo Batch</button>`}
+                    </td>
+                </tr>`).join("");
+        }
+
+        async function undoImportBatch(batchId) {
+            if (!confirm(`Undo Excel Upload Batch #${batchId}? Newly added records in that upload will be removed and edited records will revert to their previous values.`)) return;
+            const res = await apiRequest("/api/import-batches/undo", "POST", { batch_id: batchId });
+            if (res && res.success) {
+                alert(`Batch #${batchId} reverted cleanly!`);
+                loadImportBatches();
+                loadAuditLogs();
+            } else {
+                alert(res ? res.error : "Undo failed");
+            }
+        }
+
+        async function loadStorageAndPolicies() {
+            const sRes = await apiRequest("/api/settings/storage-info");
+            if (!sRes || !sRes.success) return;
+            const st = sRes.storage;
+            document.getElementById("settings-storage-details").innerHTML = `
+                <div><strong>LAN URL:</strong> <code style="color:var(--success);font-weight:700;">${escapeHtml(st.lan_url)}</code></div>
+                <div><strong>Data Folder:</strong> <code>${escapeHtml(st.active_data_dir)}</code> (${st.database_size_kb} KB)</div>`;
+            document.getElementById("cfg-custom-data-dir").value = st.configured_custom_data_dir || "";
+            document.getElementById("cfg-server-port").value = st.configured_port || 8888;
+            if (sRes.general) {
+                document.getElementById("setting-override-year").value = sRes.general.accounting_year_override || "";
+                document.getElementById("setting-delete-mode").value = sRes.general.tx_delete_mode || "soft_void";
+                document.getElementById("cfg-brand-title").value = sRes.general.brand_title || "Billing Desk";
+                document.getElementById("cfg-brand-subtitle").value = sRes.general.brand_subtitle || "";
+            }
+        }
+
+        async function saveServerFolderConfig() {
+            const res = await apiRequest("/api/settings/server-config", "POST", {
+                custom_data_dir: document.getElementById("cfg-custom-data-dir").value.trim(),
+                port: parseInt(document.getElementById("cfg-server-port").value || "8888")
+            });
+            if (res && res.success) alert(res.message);
+        }
+
+        async function setYearOverride() {
+            const res = await apiRequest("/api/settings/year-override", "POST", { year: document.getElementById("setting-override-year").value.trim() });
+            if (res && res.success) alert(res.message);
+        }
+
+        async function saveDeletePolicy() {
+            const res = await apiRequest("/api/settings/general", "POST", { tx_delete_mode: document.getElementById("setting-delete-mode").value });
+            if (res && res.success) alert("Delete rule updated!");
+        }
+
+        async function manageSampleData(action) {
+            if (!confirm("Proceed? (An automatic safety backup will be created first)")) return;
+            const res = await apiRequest("/api/settings/sample-data", "POST", { action });
+            if (res && res.success) { alert(res.message); loadBackups(); }
+        }
+
+        async function triggerBackup() {
+            const res = await apiRequest("/api/settings/backup", "POST", {});
+            if (res && res.success) { alert(`Backup Created: ${res.filename}`); loadBackups(); }
+        }
+
+        async function loadBackups() {
+            const body = document.getElementById("backup-table-body");
+            const res = await apiRequest("/api/settings/backups");
+            if (!res || !res.backups || res.backups.length === 0) {
+                body.innerHTML = "<tr><td colspan='4' class='text-center text-muted'>No backups yet.</td></tr>";
+                return;
+            }
+            body.innerHTML = res.backups.map(b => `
+                <tr>
+                    <td style="font-size:0.76rem;">${b.is_encrypted ? "🔒 " : "📦 "}<strong>${escapeHtml(b.filename)}</strong></td>
+                    <td style="font-size:0.74rem;">${escapeHtml(b.mtime)}</td>
+                    <td class="text-right" style="font-size:0.76rem;">${b.size_kb} KB</td>
+                    <td class="text-right"><a href="/api/settings/backups/download?file=${encodeURIComponent(b.filename)}" class="btn btn-secondary btn-sm">📥</a></td>
+                </tr>`).join("");
+        }
+
+        async function loadAuditLogs() {
+            const body = document.getElementById("audit-table-body");
+            const res = await apiRequest("/api/settings/audit-logs?limit=35");
+            if (!res || !res.logs) return;
+            body.innerHTML = res.logs.map(l => `
+                <tr>
+                    <td style="font-size:0.73rem;">${escapeHtml((l.timestamp || "").replace("T", " ").slice(11, 19))}</td>
+                    <td style="font-size:0.76rem;"><strong>${escapeHtml(l.username)}</strong></td>
+                    <td><span class="badge badge-inv">${escapeHtml(l.action)}</span></td>
+                    <td style="font-size:0.75rem;">${escapeHtml(l.target || "")}</td>
+                </tr>`).join("");
+        }
+    </script>
+</body>
+</html>

@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Statements</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements" class="active">📄 Statements</a></li>
+                <li><a href="/resources">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <div style="display: flex; gap: 0.5rem; margin-bottom: 1rem;">
+            <button class="btn btn-primary" id="tab-btn-single" onclick="switchStmtTab('single')">📄 Single Client Statement</button>
+            <button class="btn btn-secondary" id="tab-btn-batch" data-perm="stmt_export" onclick="switchStmtTab('batch')">📦 Batch Debtors ZIP</button>
+        </div>
+
+        <div id="section-single-stmt" class="card">
+            <div class="card-header">
+                <div>
+                    <h3>Client Statement of Account / 客户对账单</h3>
+                    <p style="font-size: 0.84rem; color: var(--text-muted);">Consolidates selected firm entities with live letterhead, payment banks, and FIFO aging.</p>
+                </div>
+            </div>
+
+            <div style="display: grid; grid-template-columns: 2fr 1fr 1.5fr; gap: 1rem; align-items: end; background: #F8FAFC; padding: 1.1rem; border-radius: 6px; border: 1px solid var(--border);">
+                <div class="form-group" style="margin-bottom: 0;">
+                    <label for="stmt-client-code">Client / 客户:</label>
+                    <select id="stmt-client-code"><option value="">-- Choose Client --</option></select>
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                    <label for="stmt-date">As-At Date / 截至日期:</label>
+                    <input type="date" id="stmt-date">
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                    <label>Include Firms:</label>
+                    <div id="single-firms-box" style="display: flex; gap: 0.85rem; flex-wrap: wrap; margin-top: 0.35rem;"></div>
+                </div>
+            </div>
+
+            <div style="display: flex; justify-content: flex-end; margin-top: 1rem;">
+                <button class="btn btn-primary" onclick="previewStatement()">👁️ Preview Statement</button>
+            </div>
+            <div id="statement-preview-container"></div>
+        </div>
+
+        <div id="section-batch-stmt" class="card" style="display: none;">
+            <div class="card-header">
+                <div>
+                    <h3>Batch Statement Packager (.zip)</h3>
+                    <p style="font-size: 0.84rem; color: var(--text-muted);">Generate formatted `.xlsx` statements for all selected clients in 1 click.</p>
+                </div>
+                <button class="btn btn-success" id="btn-batch-generate" onclick="triggerBatchStatements()">📦 Download Selected (.zip)</button>
+            </div>
+
+            <div style="display: flex; gap: 1rem; align-items: center; flex-wrap: wrap; margin-bottom: 1rem; background: #F8FAFC; padding: 0.9rem; border-radius: 6px; border: 1px solid var(--border);">
+                <div>
+                    <label style="font-size: 0.84rem; font-weight: 600;">As-At Date:</label>
+                    <input type="date" id="batch-date" style="width: 165px;">
+                </div>
+                <div id="batch-firms-box" style="display: flex; gap: 0.85rem; align-items: center;"></div>
+                <div style="margin-left: auto; display: flex; gap: 0.45rem;">
+                    <button class="btn btn-secondary btn-sm" onclick="selectAllBatchClients(true)">Select Outstanding (&gt;RM 0)</button>
+                    <button class="btn btn-secondary btn-sm" onclick="selectAllBatchClients(false)">Deselect All</button>
+                </div>
+            </div>
+
+            <div class="table-responsive" style="max-height: 450px; overflow-y: auto;">
+                <table class="data-table">
+                    <thead>
+                        <tr><th style="width:45px;" class="text-center">Pick</th><th style="width:110px;">Code</th><th>Company Name</th><th>SSM Reg No</th><th style="width:155px;" class="text-right">Balance (RM)</th></tr>
+                    </thead>
+                    <tbody id="batch-clients-body"></tbody>
+                </table>
+            </div>
+        </div>
+    </main>
+
+    <footer>Billing Desk | Client Statement Suite</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        document.addEventListener("userReady", async () => {
+            const today = new Date().toISOString().split("T")[0];
+            document.getElementById("stmt-date").value = today;
+            document.getElementById("batch-date").value = today;
+
+            const [compRes, cRes] = await Promise.all([apiRequest("/api/companies"), apiRequest("/api/clients?limit=5000")]);
+            const firms = (compRes && compRes.companies && compRes.companies.length) ? compRes.companies : [{ code: "CO1" }, { code: "CO2" }, { code: "CO3" }];
+
+            document.getElementById("single-firms-box").innerHTML = firms.map(f => `<label class="perm-item"><input type="checkbox" name="firm" value="${escapeHtml(f.code)}" checked> ${escapeHtml(f.code)}</label>`).join("");
+            document.getElementById("batch-firms-box").innerHTML = `<span style="font-size:0.84rem;font-weight:600;">Firms:</span>` + firms.map(f => `<label class="perm-item"><input type="checkbox" name="batch-firm" value="${escapeHtml(f.code)}" checked> ${escapeHtml(f.code)}</label>`).join("");
+
+            if (cRes && cRes.clients) {
+                const sel = document.getElementById("stmt-client-code");
+                const batchBody = document.getElementById("batch-clients-body");
+                cRes.clients.forEach(c => {
+                    const opt = document.createElement("option");
+                    opt.value = c.client_code; opt.text = `${c.client_code} — ${c.company_name}`;
+                    sel.appendChild(opt);
+                });
+                batchBody.innerHTML = cRes.clients.map(c => `
+                    <tr>
+                        <td class="text-center"><input type="checkbox" name="batch-client" data-pos="${c.current_balance > 0 ? '1' : '0'}" value="${escapeHtml(c.client_code)}" ${c.current_balance > 0 ? "checked" : ""}></td>
+                        <td><strong>${escapeHtml(c.client_code)}</strong></td>
+                        <td>${escapeHtml(c.company_name)}</td>
+                        <td>${escapeHtml(c.co_new || "-")}</td>
+                        <td class="text-right font-mono" style="font-weight:700;color:${c.current_balance > 0 ? "var(--danger)" : "var(--text-main)"};">RM ${(c.current_balance || 0).toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
+                    </tr>`).join("");
+
+                const preSelect = new URLSearchParams(window.location.search).get("code");
+                if (preSelect) { sel.value = preSelect; previewStatement(); }
+            }
+        });
+
+        function switchStmtTab(tab) {
+            const isSingle = tab === "single";
+            document.getElementById("section-single-stmt").style.display = isSingle ? "block" : "none";
+            document.getElementById("section-batch-stmt").style.display = isSingle ? "none" : "block";
+            document.getElementById("tab-btn-single").className = isSingle ? "btn btn-primary" : "btn btn-secondary";
+            document.getElementById("tab-btn-batch").className = isSingle ? "btn btn-secondary" : "btn btn-primary";
+        }
+
+        function selectAllBatchClients(onlyPositive = true) {
+            document.querySelectorAll("input[name='batch-client']").forEach(b => {
+                b.checked = onlyPositive ? b.getAttribute("data-pos") === "1" : false;
+            });
+        }
+
+        async function previewStatement() {
+            const code = document.getElementById("stmt-client-code").value;
+            const asAt = document.getElementById("stmt-date").value;
+            const firmBoxes = Array.from(document.querySelectorAll("input[name='firm']:checked")).map(cb => cb.value);
+            const container = document.getElementById("statement-preview-container");
+            if (!code) { container.innerHTML = `<div style="margin-top:1rem;background:#FEF3C7;color:#92400E;padding:0.75rem;border-radius:6px;">Please select a client first.</div>`; return; }
+
+            container.innerHTML = `<div style="text-align:center;padding:2rem;color:var(--text-muted);">Calculating FIFO statement...</div>`;
+            const firmsParam = firmBoxes.join(",");
+            const res = await apiRequest(`/api/statements/preview?code=${encodeURIComponent(code)}&date=${encodeURIComponent(asAt)}&firms=${encodeURIComponent(firmsParam)}`);
+            if (!res || !res.success) {
+                container.innerHTML = `<div style="margin-top:1rem;background:#FEE2E2;color:#991B1B;padding:0.75rem;border-radius:6px;">${escapeHtml(res ? res.error : "Failed")}</div>`;
+                return;
+            }
+
+            const c = res.client, fifo = res.fifo, b = fifo.buckets, txs = res.transactions;
+            const canDl = userHasPerm("stmt_export");
+            const downloadUrl = `/api/statements/download?code=${encodeURIComponent(code)}&date=${encodeURIComponent(asAt)}&firms=${encodeURIComponent(firmsParam)}`;
+
+            container.innerHTML = `
+                <div style="margin-top:1.3rem;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:1.2rem;">
+                    <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:1rem;border-bottom:1px solid var(--border);padding-bottom:1rem;">
+                        <div>
+                            <span class="badge badge-inv font-mono">${escapeHtml(c.client_code)}</span>
+                            <h2 style="font-size:1.2rem;color:var(--primary);margin:0.3rem 0;">${escapeHtml(c.company_name)}</h2>
+                            <p style="font-size:0.84rem;color:var(--text-muted);margin:0;">SSM: <strong>${escapeHtml(c.co_new || "-")}</strong> | Attn: <strong>${escapeHtml(c.attn || "-")}</strong></p>
+                        </div>
+                        <div style="text-align:right;">
+                            <strong style="font-size:1.05rem;">As At: ${escapeHtml(res.as_at_date)}</strong><br>
+                            ${canDl ? `<a href="${downloadUrl}" class="btn btn-success" style="margin-top:0.45rem;">📥 Download Statement (.xlsx)</a>` : ""}
+                        </div>
+                    </div>
+                    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:0.7rem;margin-top:1.1rem;text-align:center;">
+                        <div style="background:#F0FDF4;border:1px solid #BBF7D0;padding:0.7rem;border-radius:6px;"><div style="font-size:0.73rem;font-weight:700;color:#166534;">CURRENT (&lt;30d)</div><div style="font-size:1.05rem;font-weight:800;color:#15803D;">RM ${b.current.toLocaleString(undefined,{minimumFractionDigits:2})}</div></div>
+                        <div style="background:#EFF6FF;border:1px solid #BFDBFE;padding:0.7rem;border-radius:6px;"><div style="font-size:0.73rem;font-weight:700;color:#1E40AF;">31-60 DAYS</div><div style="font-size:1.05rem;font-weight:800;color:#1D4ED8;">RM ${b.days_30.toLocaleString(undefined,{minimumFractionDigits:2})}</div></div>
+                        <div style="background:#FFFBEB;border:1px solid #FDE68A;padding:0.7rem;border-radius:6px;"><div style="font-size:0.73rem;font-weight:700;color:#92400E;">61-90 DAYS</div><div style="font-size:1.05rem;font-weight:800;color:#B45309;">RM ${b.days_60.toLocaleString(undefined,{minimumFractionDigits:2})}</div></div>
+                        <div style="background:#FEF2F2;border:1px solid #FECACA;padding:0.7rem;border-radius:6px;"><div style="font-size:0.73rem;font-weight:700;color:#991B1B;">OVER 90 DAYS</div><div style="font-size:1.05rem;font-weight:800;color:#DC2626;">RM ${b.days_90.toLocaleString(undefined,{minimumFractionDigits:2})}</div></div>
+                        <div style="background:#1F4E78;color:#FFFFFF;padding:0.7rem;border-radius:6px;"><div style="font-size:0.73rem;font-weight:700;">NET OUTSTANDING</div><div style="font-size:1.15rem;font-weight:800;">RM ${fifo.net_balance.toLocaleString(undefined,{minimumFractionDigits:2})}</div></div>
+                    </div>
+                    <div class="table-responsive" style="margin-top:1.1rem;">
+                        <table class="data-table">
+                            <thead><tr><th>Date</th><th>Firm</th><th>Dept</th><th>Type</th><th>Ref No</th><th>Particular</th><th class="text-right">Debit</th><th class="text-right">Credit</th><th class="text-right">Balance</th></tr></thead>
+                            <tbody>
+                                ${txs.length === 0 ? "<tr><td colspan='9' class='text-center text-muted'>No transactions.</td></tr>" :
+                                    txs.map(t => `<tr><td>${escapeHtml(t.tx_date)}</td><td><span class="badge badge-inv">${escapeHtml(t.firm_code)}</span></td><td>${escapeHtml(t.service_code)}</td><td>${escapeHtml(t.tx_type)}</td><td><strong>${escapeHtml(t.ref_no)}</strong></td><td>${escapeHtml(t.particular || "-")}</td><td class="text-right font-mono">${t.dr > 0 ? t.dr.toLocaleString(undefined,{minimumFractionDigits:2}) : "-"}</td><td class="text-right font-mono">${t.cr > 0 ? t.cr.toLocaleString(undefined,{minimumFractionDigits:2}) : "-"}</td><td class="text-right font-mono" style="font-weight:700;">RM ${t.running_bal.toLocaleString(undefined,{minimumFractionDigits:2})}</td></tr>`).join("")}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>`;
+        }
+    </script>
+</body>
+</html>

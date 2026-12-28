@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Billing Desk — Files & Templates</title>
+    <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+    <header class="navbar">
+        <div class="brand">📒 Billing Desk <span class="sub">| Client Accounts & Statements</span></div>
+        <nav>
+            <ul class="nav-links">
+                <li><a href="/dashboard">📊 Home</a></li>
+                <li data-perm="clients_view"><a href="/clients">👥 Clients</a></li>
+                <li data-perm-any="tx_add,tx_import"><a href="/billing">📝 Billing</a></li>
+                <li data-perm="tx_view"><a href="/ledger">📑 Ledger</a></li>
+                <li data-perm="stmt_view"><a href="/statements">📄 Statements</a></li>
+                <li><a href="/resources" class="active">📂 Files & Templates</a></li>
+                <li data-perm="rep_view"><a href="/reports">📈 Reports</a></li>
+                <li><a href="/settings">⚙️ Settings</a></li>
+            </ul>
+        </nav>
+        <div class="nav-user">
+            <span id="user-display">User</span>
+            <span class="role-badge" id="role-badge">STAFF</span>
+            <button class="btn btn-secondary btn-sm" onclick="doLogout()">Logout</button>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- Unified Upload + Download Action Header (Replaces separate Excel Bridge & Resources!) -->
+        <div class="card" style="margin-bottom: 1.3rem; background: linear-gradient(135deg, #F8FAFC 0%, #EFF6FF 100%); border-left: 5px solid var(--primary);">
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 1rem;">
+                <div>
+                    <h2 style="color: var(--primary); font-size: 1.28rem; margin-bottom: 0.2rem;">
+                        📂 Excel Files, Templates & Smart Sync Hub / 模板下载与Excel智能同步中心
+                    </h2>
+                    <p style="font-size: 0.85rem; color: var(--text-muted); margin: 0;">
+                        Download any blank template OR live Excel file, edit in Microsoft Excel, and upload back with automatic <strong>Added / Edited / Deleted</strong> change preview!
+                    </p>
+                </div>
+                <div style="display: flex; gap: 0.5rem; flex-wrap: wrap;">
+                    <button class="btn btn-success" data-perm="clients_import" onclick="openSmartExcelModal('CLIENTS')">📤 Upload Client Excel (Preview Diff)</button>
+                    <button class="btn btn-success" data-perm="tx_import" onclick="openSmartExcelModal('BILLING')">📤 Upload Billing Excel (Preview Diff)</button>
+                    <a href="/api/excel/templates/all-zip" data-perm="tpl_download" class="btn btn-primary">📦 All Blank Templates (.zip)</a>
+                </div>
+            </div>
+        </div>
+
+        <!-- 1. Standard Blank Templates -->
+        <div class="card" data-perm="tpl_download" style="margin-bottom: 1.3rem;">
+            <div class="card-header">
+                <div>
+                    <h3>1️⃣ Official Blank Templates / 标准空白模板</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">Live-generated with your latest Clients (<span id="res-client-count">0</span> active), Custom Client Columns, Firm Banks, and Excel dropdowns.</p>
+                </div>
+            </div>
+            <div class="grid-3" style="margin-bottom: 0;">
+                <div style="background:#F8FAFC;padding:1.05rem;border-radius:8px;border:1px solid var(--border);display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <span class="badge badge-inv">CLIENT DIRECTORY</span>
+                        <h4 style="color:var(--primary);margin:0.4rem 0;">Template Client Master.xlsx</h4>
+                        <p style="font-size:0.81rem;color:var(--text-muted);margin-bottom:0.9rem;">Includes all standard + custom client columns and live firm banks (fill from Row 3).</p>
+                    </div>
+                    <a href="/api/excel/templates/client-master" class="btn btn-secondary" style="justify-content:center;">📥 Download Template Client Master</a>
+                </div>
+
+                <div style="background:#EFF6FF;padding:1.05rem;border-radius:8px;border:1px solid #BFDBFE;display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <span class="badge badge-inv">READY TO PASS TO STAFF</span>
+                        <h4 style="color:#1E40AF;margin:0.4rem 0;">Template Invoice.xlsx</h4>
+                        <p style="font-size:0.81rem;color:#1E3A8A;margin-bottom:0.9rem;">Editable <code>A1:D1</code> title synced across Invoice, Credit Note &amp; Collection tabs (Row 5 sample, fill from Row 6).</p>
+                    </div>
+                    <a href="/api/excel/templates/department-billing" class="btn btn-primary" style="justify-content:center;">📥 Download Template Invoice</a>
+                </div>
+
+                <div style="background:#F0FDF4;padding:1.05rem;border-radius:8px;border:1px solid #BBF7D0;display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <span class="badge badge-col">ALL DEPARTMENTS</span>
+                        <h4 style="color:#166534;margin:0.4rem 0;">Template Invoice - All Departments.xlsx</h4>
+                        <p style="font-size:0.81rem;color:#14532D;margin-bottom:0.9rem;">Multi-sheet workbook combining all active departments in one file.</p>
+                    </div>
+                    <a href="/api/excel/templates/department-billing?service=ALL" class="btn btn-success" style="justify-content:center;">📥 Download All-Depts Workbook</a>
+                </div>
+            </div>
+        </div>
+
+        <!-- 2. Dedicated Department Billing Templates -->
+        <div class="card" data-perm="tpl_download" style="margin-bottom: 1.3rem;">
+            <div class="card-header">
+                <div>
+                    <h3>2️⃣ Department Billing Workbooks / 各业务部门专属Excel模板</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">Pre-configured with each department's Firm Code, Ref Prefixes, and Default Particular.</p>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="data-table">
+                    <thead>
+                        <tr><th style="width:95px;">Code</th><th>Department Name</th><th style="width:85px;">Firm</th><th>Prefixes (Inv / CN / Col)</th><th>Default Particular</th><th class="text-right">Download</th></tr>
+                    </thead>
+                    <tbody id="res-dept-table-body"></tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- 3. Live Editable Exports & Boss Databook -->
+        <div class="card" style="margin-bottom: 1.3rem;">
+            <div class="card-header">
+                <div>
+                    <h3>3️⃣ Live Editable Excel Exports / 导出当前完整数据进行离线编辑或存档</h3>
+                    <p style="font-size: 0.83rem; color: var(--text-muted);">You can download Live Clients or Live Ledger, edit rows directly in Excel, and upload them back above!</p>
+                </div>
+            </div>
+            <div class="grid-3" style="margin-bottom: 0;">
+                <div data-perm="clients_export" style="background:#FFFFFF;padding:1rem;border-radius:8px;border:1px solid var(--border);display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <h4 style="color:var(--primary-dark);margin-bottom:0.3rem;">👥 Live Client Master (.xlsx)</h4>
+                        <p style="font-size:0.81rem;color:var(--text-muted);margin-bottom:0.85rem;">All active clients, custom columns, balances & banks. Round-trip editable!</p>
+                    </div>
+                    <a href="/api/excel/export-client-master" class="btn btn-secondary" style="justify-content:center;">📥 Download Live Clients</a>
+                </div>
+
+                <div data-perm="tx_export" style="background:#FFFFFF;padding:1rem;border-radius:8px;border:1px solid var(--border);display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <h4 style="color:var(--primary-dark);margin-bottom:0.3rem;">📑 Live Billing Ledger (.xlsx)</h4>
+                        <p style="font-size:0.81rem;color:var(--text-muted);margin-bottom:0.85rem;">All transactions in your permitted departments. Round-trip editable!</p>
+                    </div>
+                    <a href="/api/reports/download-ledger" class="btn btn-secondary" style="justify-content:center;">📥 Download Live Ledger</a>
+                </div>
+
+                <div class="admin-only" style="background:#ECFDF5;padding:1rem;border-radius:8px;border:1px solid #6EE7B7;display:flex;flex-direction:column;justify-content:space-between;">
+                    <div>
+                        <h4 style="color:#065F46;margin-bottom:0.3rem;">📗 Full Readable Master Databook</h4>
+                        <p style="font-size:0.81rem;color:#047857;margin-bottom:0.85rem;">100% of every database table (Clients, Active & Voided Ledger, Banks, Audit Log) in 1 readable Excel file!</p>
+                    </div>
+                    <a href="/api/settings/export-full-databook" class="btn btn-success" style="justify-content:center;">📥 Export Complete Databook</a>
+                </div>
+            </div>
+        </div>
+
+        <!-- 4. Sample Training Files & Guides -->
+        <div class="card">
+            <div class="card-header"><h3>4️⃣ Sample Training Examples & Offline Manuals / 示例文件与操作手册</h3></div>
+            <div class="grid-4" style="margin-bottom: 0;">
+                <div style="background:#F8FAFC;padding:0.9rem;border-radius:6px;border:1px solid var(--border);">
+                    <strong>📘 Sample Client Master</strong>
+                    <p style="font-size:0.78rem;color:var(--text-muted);margin:0.3rem 0 0.7rem 0;">5-client filled example for new staff training.</p>
+                    <a href="/api/excel/samples/client-master" class="btn btn-secondary btn-sm">📥 Sample Clients (.xlsx)</a>
+                </div>
+                <div style="background:#F8FAFC;padding:0.9rem;border-radius:6px;border:1px solid var(--border);">
+                    <strong>📗 Sample Billing Sheet</strong>
+                    <p style="font-size:0.78rem;color:var(--text-muted);margin:0.3rem 0 0.7rem 0;">Filled Invoice, CN & Collection example rows.</p>
+                    <a href="/api/excel/samples/billing" class="btn btn-secondary btn-sm">📥 Sample Billing (.xlsx)</a>
+                </div>
+                <div style="background:#F8FAFC;padding:0.9rem;border-radius:6px;border:1px solid var(--border);">
+                    <strong>📄 Staff User Manual</strong>
+                    <p style="font-size:0.78rem;color:var(--text-muted);margin:0.3rem 0 0.7rem 0;">Offline bilingual daily operating guide.</p>
+                    <a href="/api/docs/download?file=USER_GUIDE.txt" class="btn btn-secondary btn-sm">📥 USER_GUIDE.txt</a>
+                </div>
+                <div class="admin-only" style="background:#FEF3C7;padding:0.9rem;border-radius:6px;border:1px solid #FDE68A;">
+                    <strong>👑 Admin & Maintainer Docs</strong>
+                    <p style="font-size:0.78rem;color:#92400E;margin:0.3rem 0 0.7rem 0;">Server setup & technical architecture guides.</p>
+                    <div style="display:flex;gap:0.4rem;flex-wrap:wrap;">
+                        <a href="/api/docs/download?file=ADMIN_GUIDE.txt" class="btn btn-warning btn-sm">ADMIN</a>
+                        <a href="/api/docs/download?file=MAINTAINER_GUIDE.txt" class="btn btn-warning btn-sm">MAINTAINER</a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </main>
+
+    <footer>Billing Desk | Unified Files & Templates Hub</footer>
+
+    <script src="/static/js/app.js"></script>
+    <script>
+        document.addEventListener("userReady", async () => {
+            const res = await apiRequest("/api/resources/catalog");
+            if (!res || !res.success) return;
+            const cnt = document.getElementById("res-client-count");
+            if (cnt) cnt.innerText = res.client_count || 0;
+            const tbody = document.getElementById("res-dept-table-body");
+            if (tbody) {
+                tbody.innerHTML = (!res.departments || res.departments.length === 0)
+                    ? "<tr><td colspan='6' class='text-center text-muted'>No departments assigned.</td></tr>"
+                    : res.departments.map(d => `
+                        <tr>
+                            <td><strong>${escapeHtml(d.code)}</strong></td>
+                            <td><strong>${escapeHtml(d.name)}</strong></td>
+                            <td><span class="badge ${d.firm_code === 'CO1' ? 'badge-inv' : 'badge-col'}">${escapeHtml(d.firm_code)}</span></td>
+                            <td class="font-mono" style="font-size:0.8rem;">${escapeHtml(d.ref_prefix_inv || "")} / ${escapeHtml(d.ref_prefix_cn || "")} / ${escapeHtml(d.ref_prefix_col || "")}</td>
+                            <td>${escapeHtml(d.default_particular || "-")}</td>
+                            <td class="text-right"><a href="/api/excel/templates/department-billing?service=${encodeURIComponent(d.code)}" class="btn btn-primary btn-sm">📥 Template Invoice - ${escapeHtml(d.code)}.xlsx</a></td>
+                        </tr>`).join("");
+            }
+            applyDomPermissions();
+        });
+    </script>
+</body>
+</html>
