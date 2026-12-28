@@ -317,8 +317,16 @@ async function runSmartExcelPreview() {
     const s = res.summary;
     const caps = res.user_caps || { can_add: true, can_edit: true, can_delete: false };
     const changes = res.changes || [];
+    const rowErrors = res.errors || (s && s.errors) || [];
 
     let warnHtml = "";
+    if (rowErrors.length > 0) {
+        warnHtml += `<div style="background:#FEE2E2;border:1px solid #EF4444;color:#991B1B;padding:0.75rem 0.9rem;border-radius:6px;margin-bottom:0.75rem;font-size:0.83rem;">
+            🚨 <strong>${rowErrors.length} Invalid Row Error(s) Detected — Apply Blocked:</strong>
+            <div style="margin-top:0.35rem;max-height:150px;overflow-y:auto;line-height:1.45;">${rowErrors.map(escapeHtml).join("<br>")}</div>
+            <div style="margin-top:0.45rem;font-weight:600;">Please fix these rows in Excel and re-upload so no records are silently dropped.</div>
+        </div>`;
+    }
     if (s.new_custom_columns && s.new_custom_columns.length > 0) {
         warnHtml += `<div style="background:#EFF6FF;border:1px solid #93C5FD;color:#1E40AF;padding:0.6rem 0.85rem;border-radius:5px;margin-bottom:0.75rem;font-size:0.83rem;">🧩 <strong>New Custom Columns Detected in Excel:</strong> ${s.new_custom_columns.map(escapeHtml).join(", ")}</div>`;
     }
@@ -332,15 +340,20 @@ async function runSmartExcelPreview() {
             <span class="badge badge-warn" style="font-size:0.82rem;padding:0.3rem 0.65rem;">🟡 ~${s.edited} Edited</span>
             <span class="badge badge-cn" style="font-size:0.82rem;padding:0.3rem 0.65rem;">🔴 -${s.deleted} Deleted / Void</span>
             <span class="badge" style="background:#E2E8F0;color:#475569;font-size:0.82rem;padding:0.3rem 0.65rem;">⚪ ${s.unchanged} Unchanged (Ignored)</span>
+            ${rowErrors.length > 0 ? `<span class="badge badge-cn" style="font-size:0.82rem;padding:0.3rem 0.65rem;">🚨 ${rowErrors.length} Invalid Row(s)</span>` : ""}
         </div>`;
 
     if (changes.length === 0) {
-        area.innerHTML = summaryBar + warnHtml + `<div style="background:#F8FAFC;padding:1.25rem;text-align:center;border-radius:6px;border:1px solid var(--border);color:var(--text-muted);">✅ Every row in this Excel file already matches the live database — no changes needed!</div>`;
+        const emptyMsg = rowErrors.length > 0
+            ? "❌ No valid rows could be staged until the errors above are fixed."
+            : "✅ Every row in this Excel file already matches the live database — no changes needed!";
+        area.innerHTML = summaryBar + warnHtml + `<div style="background:#F8FAFC;padding:1.25rem;text-align:center;border-radius:6px;border:1px solid var(--border);color:var(--text-muted);">${emptyMsg}</div>`;
         return;
     }
 
+    const hasBlockingErrors = rowErrors.length > 0;
     const rowsHtml = changes.map(c => {
-        const permitted = (c.action === "ADD" && caps.can_add) || (c.action === "EDIT" && caps.can_edit) || (c.action === "DELETE" && caps.can_delete);
+        const permitted = !hasBlockingErrors && ((c.action === "ADD" && caps.can_add) || (c.action === "EDIT" && caps.can_edit) || (c.action === "DELETE" && caps.can_delete));
         const badgeCls = c.action === "ADD" ? "badge-col" : (c.action === "EDIT" ? "badge-warn" : "badge-cn");
         const diffsHtml = (c.diffs || []).map(d => {
             if (c.action === "ADD") {
@@ -349,6 +362,7 @@ async function runSmartExcelPreview() {
             return `<div><strong>${escapeHtml(d.field)}:</strong> <span class="diff-pill-old">${escapeHtml(d.old)}</span> ➡️ <span class="diff-pill-new">${escapeHtml(d.new)}</span></div>`;
         }).join("");
 
+        const permAllowed = (c.action === "ADD" && caps.can_add) || (c.action === "EDIT" && caps.can_edit) || (c.action === "DELETE" && caps.can_delete);
         return `
         <tr>
             <td class="text-center">
@@ -359,7 +373,7 @@ async function runSmartExcelPreview() {
             <td><strong>${escapeHtml(c.title)}</strong>${c.warning ? `<br><small style="color:var(--warning);">⚠️ ${escapeHtml(c.warning)}</small>` : ""}</td>
             <td style="font-size:0.81rem;line-height:1.55;">
                 ${diffsHtml}
-                ${!permitted ? `<div style="color:var(--danger);font-weight:700;">🔒 Blocked: Your account does not have '${c.action}' permission</div>` : ""}
+                ${!permAllowed ? `<div style="color:var(--danger);font-weight:700;">🔒 Blocked: Your account does not have '${c.action}' permission</div>` : ""}
             </td>
         </tr>`;
     }).join("");
@@ -371,7 +385,7 @@ async function runSmartExcelPreview() {
             <table class="data-table">
                 <thead>
                     <tr>
-                        <th style="width:42px;" class="text-center"><input type="checkbox" checked onchange="document.querySelectorAll('input[name=sem-pick-chg]:not(:disabled)').forEach(cb=>cb.checked=this.checked)"></th>
+                        <th style="width:42px;" class="text-center"><input type="checkbox" ${hasBlockingErrors ? "disabled" : "checked"} onchange="document.querySelectorAll('input[name=sem-pick-chg]:not(:disabled)').forEach(cb=>cb.checked=this.checked)"></th>
                         <th style="width:80px;">Change</th>
                         <th style="width:130px;">Code / Ref</th>
                         <th>Company / Title</th>
@@ -382,10 +396,10 @@ async function runSmartExcelPreview() {
             </table>
         </div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-top:1rem;">
-            <small class="text-muted">Untick any row you do not wish to apply. Every confirmed batch can also be undone by Admin.</small>
+            <small class="text-muted">${hasBlockingErrors ? "Fix all invalid row errors in Excel and re-scan before confirming." : "Untick any row you do not wish to apply. Every confirmed batch can also be undone by Admin."}</small>
             <div style="display:flex;gap:0.6rem;">
                 <button type="button" class="btn btn-secondary" onclick="closeSmartExcelModal()">Cancel</button>
-                <button type="button" class="btn btn-success" id="sem-btn-apply" onclick="confirmApplySmartDiff()">✅ Step 2: Confirm & Apply Selected Changes</button>
+                <button type="button" class="btn btn-success" id="sem-btn-apply" ${hasBlockingErrors ? "disabled title='Fix invalid row errors before applying'" : ""} onclick="confirmApplySmartDiff()">✅ Step 2: Confirm & Apply Selected Changes</button>
             </div>
         </div>`;
 }

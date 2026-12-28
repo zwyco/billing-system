@@ -8,6 +8,7 @@ Supports:
   4. Recording every confirmed upload into ImportBatchRepository so Admin can Undo any upload batch in 1 click!
 """
 import os
+import re
 import json
 import datetime
 from typing import Dict, Any, Optional, List, Tuple
@@ -20,11 +21,17 @@ from database.repository import (
 )
 from engine.fifo_aging import parse_date
 
+_SAFE_PHONE_RE = re.compile(r"^\+\d[\d\s\-()]{4,}$")
+
 
 def _clean_str(val) -> str:
     if val is None:
         return ""
-    return str(val).strip()
+    s = str(val).strip()
+    # Preserve Malaysian/international phone numbers (+60...) if previously exported with leading apostrophe
+    if len(s) >= 6 and s[0] == "'" and _SAFE_PHONE_RE.match(s[1:]):
+        return s[1:]
+    return s
 
 
 def _is_delete_marker(text: str) -> bool:
@@ -630,7 +637,6 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
             if not tx_date:
                 err_msg = f"Row {r} ({ref_val or comp_name}): Missing or invalid date '{raw_date}'."
                 row_errors.append(err_msg)
-                warnings.append(err_msg)
                 continue
 
             try:
@@ -639,7 +645,6 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
             except ValueError as amt_err:
                 err_msg = f"Row {r} ({ref_val or comp_name}): {amt_err}"
                 row_errors.append(err_msg)
-                warnings.append(err_msg)
                 continue
 
             tx_type = sheet_tx_type
@@ -660,7 +665,6 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
                 except ValueError as amt_err:
                     err_msg = f"Row {r} ({ref_val or comp_name}): {amt_err}"
                     row_errors.append(err_msg)
-                    warnings.append(err_msg)
                     continue
                 if tx_type == "Invoice":
                     dr_val = amt
@@ -670,13 +674,26 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
             if dr_val > 0.0 and cr_val > 0.0:
                 err_msg = f"Row {r} ({ref_val or comp_name}): Cannot have both Debit and Credit > 0."
                 row_errors.append(err_msg)
-                warnings.append(err_msg)
                 continue
 
             if dr_val == 0.0 and cr_val == 0.0:
                 continue
 
-            final_ref = ref_val or f"GEN-{row_svc}-{r}"
+            if tx_type == "Invoice" and cr_val > 0.0:
+                err_msg = f"Row {r} ({ref_val or comp_name}): Invoice must have Debit > 0 (not Credit)."
+                row_errors.append(err_msg)
+                continue
+            if tx_type in ("CreditNote", "Collection") and dr_val > 0.0:
+                err_msg = f"Row {r} ({ref_val or comp_name}): {tx_type} must have Credit > 0 (not Debit)."
+                row_errors.append(err_msg)
+                continue
+
+            if not ref_val:
+                err_msg = f"Row {r} ({comp_name or desc_val}): Missing Reference No. (Ref. No. cannot be blank)."
+                row_errors.append(err_msg)
+                continue
+
+            final_ref = ref_val
             dup_warn = ""
             if final_ref.upper() in seen_refs_in_upload:
                 dup_warn = f"Duplicate Ref. No. '{final_ref}' inside uploaded file!"
@@ -684,11 +701,16 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
             seen_refs_in_upload.add(final_ref.upper())
 
             c_code = _clean_str(ws.cell(row=r, column=col_code).value) if col_code else ""
-            client = ClientRepository.get_by_code(c_code) if c_code else None
+            client = ClientRepository.get_by_code(c_code, include_inactive=True) if c_code else None
             if not client and comp_name:
-                client = ClientRepository.get_by_name(comp_name)
+                client = ClientRepository.get_by_name(comp_name, include_inactive=True)
             resolved_code = client["client_code"] if client else c_code
             resolved_name = client["company_name"] if client else (comp_name or f"UNKNOWN CLIENT {final_ref}")
+            inactive_warn = ""
+            if client and not client.get("is_active"):
+                inactive_warn = f"Client '{client['client_code']} — {client['company_name']}' is currently INACTIVE."
+                warnings.append(f"Row {r} ({final_ref}): {inactive_warn}")
+            combined_warn = " | ".join(w for w in (dup_warn, inactive_warn) if w)
 
             bank_val = _clean_str(ws.cell(row=r, column=col_bank).value) if col_bank else ""
 
@@ -744,7 +766,7 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
                         "key": final_ref,
                         "title": f"{resolved_name} ({row_svc})",
                         "diffs": diffs,
-                        "warning": dup_warn,
+                        "warning": combined_warn,
                         "record": rec_payload,
                     })
                     cid_seq += 1
@@ -762,8 +784,9 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
                         {"field": "Date / Dept", "old": "-", "new": f"{tx_date} ({row_firm}/{row_svc})"},
                         {"field": "Amount", "old": "-", "new": amt_disp},
                         *([{"field": "New Client", "old": "-", "new": f"Auto-registers '{resolved_name}'"}] if not client else []),
+                        *([{"field": "Client Status", "old": "Inactive", "new": "Posted to existing inactive client"}] if (client and not client.get("is_active")) else []),
                     ],
-                    "warning": dup_warn,
+                    "warning": combined_warn,
                     "record": rec_payload,
                 })
                 cid_seq += 1
@@ -835,9 +858,9 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
                     raise ValueError(f"Negative amount rejected for ref '{rec.get('ref_no')}'.")
 
                 c_code = rec.get("client_code") or ""
-                client = ClientRepository.get_by_code(c_code, conn=conn) if c_code else None
+                client = ClientRepository.get_by_code(c_code, include_inactive=True, conn=conn) if c_code else None
                 if not client and rec.get("company_name"):
-                    client = ClientRepository.get_by_name(rec["company_name"], conn=conn)
+                    client = ClientRepository.get_by_name(rec["company_name"], include_inactive=True, conn=conn)
                 if not client:
                     if not can_add_client:
                         skipped_perm += 1
@@ -879,8 +902,8 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
 
                 c_code = rec.get("client_code") or prev["client_code"]
                 client = (
-                    ClientRepository.get_by_code(c_code, conn=conn)
-                    or ClientRepository.get_by_name(rec.get("company_name", ""), conn=conn)
+                    ClientRepository.get_by_code(c_code, include_inactive=True, conn=conn)
+                    or ClientRepository.get_by_name(rec.get("company_name", ""), include_inactive=True, conn=conn)
                 )
                 if not client:
                     if not can_add_client:

@@ -44,7 +44,9 @@ def _use_conn(conn: Optional[sqlite3.Connection] = None) -> Generator[sqlite3.Co
             yield new_conn
 
 
-def _validate_tx_amounts(dr: Any, cr: Any) -> Tuple[float, float]:
+def _validate_tx_amounts(tx_type: str, dr: Any, cr: Any) -> Tuple[float, float]:
+    if tx_type not in ("Invoice", "CreditNote", "Collection"):
+        raise ValueError(f"Invalid transaction type '{tx_type}'.")
     try:
         dr_dec = Decimal(str(0 if dr is None else dr)).quantize(_PENNY, rounding=ROUND_HALF_UP)
         cr_dec = Decimal(str(0 if cr is None else cr)).quantize(_PENNY, rounding=ROUND_HALF_UP)
@@ -56,6 +58,10 @@ def _validate_tx_amounts(dr: Any, cr: Any) -> Tuple[float, float]:
         raise ValueError("A transaction cannot have both Debit (Dr) and Credit (Cr) greater than zero.")
     if dr_dec == _ZERO and cr_dec == _ZERO:
         raise ValueError("Transaction amount must be greater than zero.")
+    if tx_type == "Invoice" and not (dr_dec > _ZERO and cr_dec == _ZERO):
+        raise ValueError("Invoice transactions must have Debit (Dr) > 0 and Credit (Cr) = 0.")
+    if tx_type in ("CreditNote", "Collection") and not (cr_dec > _ZERO and dr_dec == _ZERO):
+        raise ValueError(f"{tx_type} transactions must have Credit (Cr) > 0 and Debit (Dr) = 0.")
     return float(dr_dec), float(cr_dec)
 
 
@@ -679,7 +685,7 @@ class TransactionRepository:
         if tx_type not in ("Invoice", "CreditNote", "Collection"):
             raise ValueError(f"Invalid transaction type '{tx_type}'.")
         norm_date = parse_date(tx_date).strftime("%Y-%m-%d")
-        dr_val, cr_val = _validate_tx_amounts(dr, cr)
+        dr_val, cr_val = _validate_tx_amounts(tx_type, dr, cr)
 
         with _use_conn(conn) as db_conn:
             cur = db_conn.cursor()
@@ -700,11 +706,15 @@ class TransactionRepository:
                 raise ValueError(f"Unknown company/firm code '{f_up}'. Configure it in Settings first.")
             f_up = comp_row["code"]
 
-            cur.execute("SELECT code FROM departments WHERE UPPER(code) = ?", (s_up,))
+            cur.execute("SELECT code, firm_code FROM departments WHERE UPPER(code) = ?", (s_up,))
             dept_row = cur.fetchone()
             if not dept_row:
                 raise ValueError(f"Unknown department/service code '{s_up}'. Configure it in Settings first.")
             s_up = dept_row["code"]
+            if dept_row["firm_code"] and dept_row["firm_code"].upper() != f_up.upper():
+                raise ValueError(
+                    f"Firm '{f_up}' does not match department '{s_up}' (configured under firm '{dept_row['firm_code']}')."
+                )
 
             cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?)", (ref_clean,))
             existing_tx = cur.fetchone()
@@ -759,7 +769,7 @@ class TransactionRepository:
         if tx_type not in ("Invoice", "CreditNote", "Collection"):
             raise ValueError(f"Invalid transaction type '{tx_type}'.")
         norm_date = parse_date(tx_date).strftime("%Y-%m-%d")
-        dr_val, cr_val = _validate_tx_amounts(dr, cr)
+        dr_val, cr_val = _validate_tx_amounts(tx_type, dr, cr)
 
         with _use_conn(conn) as db_conn:
             cur = db_conn.cursor()
@@ -778,10 +788,14 @@ class TransactionRepository:
             comp_row = cur.fetchone()
             if not comp_row:
                 raise ValueError(f"Unknown company/firm code '{f_up}'.")
-            cur.execute("SELECT code FROM departments WHERE UPPER(code) = ?", (s_up,))
+            cur.execute("SELECT code, firm_code FROM departments WHERE UPPER(code) = ?", (s_up,))
             dept_row = cur.fetchone()
             if not dept_row:
                 raise ValueError(f"Unknown department/service code '{s_up}'.")
+            if dept_row["firm_code"] and dept_row["firm_code"].upper() != comp_row["code"].upper():
+                raise ValueError(
+                    f"Firm '{comp_row['code']}' does not match department '{dept_row['code']}' (configured under firm '{dept_row['firm_code']}')."
+                )
 
             cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?) AND id != ?", (ref_clean, int(tx_id)))
             if cur.fetchone():
@@ -978,17 +992,18 @@ class TransactionRepository:
 
     @staticmethod
     def get_dashboard_summary(allowed_services: Optional[List[str]] = None) -> Dict[str, Any]:
-        as_at = datetime.date.today()
+        as_at = ClockGuardian.get_server_date()
         as_at_str = as_at.strftime("%Y-%m-%d")
-        scope_sql = "COALESCE(is_voided, 0) = 0"
-        scope_params: List[Any] = []
+        scope_sql = "COALESCE(is_voided, 0) = 0 AND tx_date <= ?"
+        scope_params: List[Any] = [as_at_str]
         if allowed_services is not None and "ALL" not in allowed_services:
             if len(allowed_services) == 0:
                 scope_sql = "0=1"
+                scope_params = []
             else:
                 placeholders = ",".join(["?"] * len(allowed_services))
-                scope_sql = f"COALESCE(is_voided, 0) = 0 AND UPPER(service_code) IN ({placeholders})"
-                scope_params = [s.upper() for s in allowed_services]
+                scope_sql = f"COALESCE(is_voided, 0) = 0 AND tx_date <= ? AND UPPER(service_code) IN ({placeholders})"
+                scope_params = [as_at_str] + [s.upper() for s in allowed_services]
 
         with get_db() as conn:
             cur = conn.cursor()
@@ -1013,12 +1028,12 @@ class TransactionRepository:
             """, scope_params)
             top_debtors = [dict(r) for r in cur.fetchall()]
 
-            # Single query instead of N+1 connections per client
+            # Single query instead of N+1 connections per client (consistent as_at_str cutoff)
             cur.execute(f"""
                 SELECT * FROM transactions
-                WHERE {scope_sql} AND tx_date <= ?
+                WHERE {scope_sql}
                 ORDER BY client_code ASC, tx_date ASC, id ASC
-            """, scope_params + [as_at_str])
+            """, scope_params)
             txs_by_client: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
             for row in cur.fetchall():
                 d_row = dict(row)
@@ -1119,7 +1134,17 @@ class ImportBatchRepository:
                     cur.execute("UPDATE transactions SET company_name = ? WHERE client_id = ?", (snap["company_name"], int(snap["id"])))
             elif b_type == "BILLING":
                 for tid in payload.get("added_ids", []):
-                    cur.execute("DELETE FROM transactions WHERE id = ?", (int(tid),))
+                    tid_int = int(tid)
+                    cur.execute("SELECT ref_no, updated_at, updated_by FROM transactions WHERE id = ?", (tid_int,))
+                    t_row = cur.fetchone()
+                    if not t_row:
+                        continue
+                    if t_row["updated_at"]:
+                        warnings.append(
+                            f"Skipped deleting imported transaction #{tid_int} ({t_row['ref_no']}): manually modified afterward by '{t_row['updated_by']}'."
+                        )
+                        continue
+                    cur.execute("DELETE FROM transactions WHERE id = ?", (tid_int,))
                 for snap in payload.get("previous_rows", []):
                     snap_id = int(snap["id"])
                     cur.execute("SELECT id FROM transactions WHERE id = ?", (snap_id,))
@@ -1188,15 +1213,17 @@ class ReportRepository:
     @staticmethod
     def get_full_aged_debtors_report(as_at_date: Optional[str] = None,
                                      allowed_services: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-        as_at = parse_date(as_at_date) if as_at_date else datetime.date.today()
+        as_at = parse_date(as_at_date) if as_at_date else ClockGuardian.get_server_date()
         as_at_str = as_at.strftime("%Y-%m-%d")
         if allowed_services is not None and "ALL" not in allowed_services and len(allowed_services) == 0:
             return []
-        clients = ClientRepository.get_all(limit=10000, include_inactive=True)
 
         txs_by_client: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         with get_db() as conn:
             cur = conn.cursor()
+            cur.execute("SELECT id, client_code, company_name, co_new, attn, is_active FROM clients ORDER BY client_code ASC")
+            clients = [dict(r) for r in cur.fetchall()]
+
             query = """
                 SELECT * FROM transactions
                 WHERE COALESCE(is_voided, 0) = 0 AND tx_date <= ?
@@ -1362,7 +1389,9 @@ class PresetRepository:
 
         with get_db() as conn:
             cur = conn.cursor()
+            snap_comp_codes = []
             for c in snapshot.get("companies", []):
+                snap_comp_codes.append(c["code"])
                 cur.execute("""
                     INSERT INTO companies (code, name, reg_no, address, phone, email, is_active)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1370,6 +1399,9 @@ class PresetRepository:
                         name = excluded.name, reg_no = excluded.reg_no, address = excluded.address,
                         phone = excluded.phone, email = excluded.email, is_active = excluded.is_active
                 """, (c["code"], c["name"], c.get("reg_no", ""), c.get("address", ""), c.get("phone", ""), c.get("email", ""), int(c.get("is_active", 1))))
+            if snap_comp_codes:
+                placeholders = ",".join(["?"] * len(snap_comp_codes))
+                cur.execute(f"UPDATE companies SET is_active = 0 WHERE code NOT IN ({placeholders})", snap_comp_codes)
 
             cur.execute("DELETE FROM bank_accounts")
             for b in snapshot.get("banks", []):
@@ -1378,7 +1410,9 @@ class PresetRepository:
                     VALUES (?, ?, ?, ?, ?, ?)
                 """, (b["firm_code"], b["bank_name"], b["account_no"], b.get("account_name", ""), b["label"], int(b.get("is_active", 1))))
 
+            snap_dept_codes = []
             for d in snapshot.get("departments", []):
+                snap_dept_codes.append(d["code"])
                 cur.execute("""
                     INSERT INTO departments (code, name, firm_code, ref_prefix_inv, ref_prefix_cn, ref_prefix_col, ref_mode, default_particular, is_active)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1388,6 +1422,9 @@ class PresetRepository:
                         ref_prefix_col = excluded.ref_prefix_col, ref_mode = excluded.ref_mode,
                         default_particular = excluded.default_particular, is_active = excluded.is_active
                 """, (d["code"], d["name"], d["firm_code"], d.get("ref_prefix_inv", ""), d.get("ref_prefix_cn", ""), d.get("ref_prefix_col", ""), d.get("ref_mode", "YYYYMM_2"), d.get("default_particular", ""), int(d.get("is_active", 1))))
+            if snap_dept_codes:
+                placeholders = ",".join(["?"] * len(snap_dept_codes))
+                cur.execute(f"UPDATE departments SET is_active = 0 WHERE code NOT IN ({placeholders})", snap_dept_codes)
 
             if "custom_columns" in snapshot:
                 now_iso = datetime.datetime.now().isoformat()

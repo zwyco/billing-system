@@ -63,7 +63,9 @@ MAX_POST_BYTES = 25 * 1024 * 1024  # 25 MB upload / request body cap
 PENDING_DIFF_TTL_SECONDS = 1800    # 30 minutes
 DECRYPTED_VAULT_TTL_SECONDS = 600  # 10 minutes
 LOGIN_MAX_FAILS = 5
+LOGIN_IP_MAX_FAILS = 20            # Per-IP cap across all usernames to stop PIN spraying
 LOGIN_LOCKOUT_SECONDS = 300        # 5 minutes
+LOGIN_ATTEMPTS_MAX_KEYS = 500      # Bounded memory cap for in-memory rate-limit maps
 
 # Thread-safe staged diff previews (bound to owner_username + 30-min expiry)
 _PENDING_DIFFS: Dict[str, Dict[str, Any]] = {}
@@ -73,8 +75,9 @@ _PENDING_DIFFS_LOCK = threading.Lock()
 _DECRYPTED_VAULTS: Dict[str, Dict[str, Any]] = {}
 _DECRYPTED_VAULTS_LOCK = threading.Lock()
 
-# Thread-safe in-memory login rate limiter keyed by (client_ip, identifier)
+# Thread-safe in-memory login rate limiter keyed by (client_ip, identifier) and by client_ip
 _LOGIN_ATTEMPTS: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_LOGIN_IP_ATTEMPTS: Dict[str, Dict[str, Any]] = {}
 _LOGIN_LOCK = threading.Lock()
 
 
@@ -144,25 +147,42 @@ def _pop_decrypted_vault(fname: str, owner_username: str) -> Optional[bytes]:
         return entry["bytes"]
 
 
+def _prune_login_maps_locked(now: float):
+    """Prunes expired entries and enforces a hard memory cap on rate-limit dicts (caller holds _LOGIN_LOCK)."""
+    for store in (_LOGIN_ATTEMPTS, _LOGIN_IP_ATTEMPTS):
+        expired = [
+            k for k, rec in store.items()
+            if (rec.get("locked_until", 0) and rec["locked_until"] <= now)
+            or (not rec.get("locked_until", 0) and now - rec.get("first_fail", 0) > LOGIN_LOCKOUT_SECONDS)
+        ]
+        for k in expired:
+            store.pop(k, None)
+        if len(store) > LOGIN_ATTEMPTS_MAX_KEYS:
+            overflow = len(store) - LOGIN_ATTEMPTS_MAX_KEYS
+            for k in list(store.keys())[:overflow]:
+                store.pop(k, None)
+
+
 def _check_login_rate_limit(client_ip: str, identifier: str) -> int:
     key = (client_ip, identifier.strip().lower())
     now = time.time()
     with _LOGIN_LOCK:
-        rec = _LOGIN_ATTEMPTS.get(key)
-        if not rec:
-            return 0
-        locked_until = rec.get("locked_until", 0)
-        if locked_until > now:
-            return int(locked_until - now) + 1
-        if locked_until and locked_until <= now:
-            _LOGIN_ATTEMPTS.pop(key, None)
-        return 0
+        _prune_login_maps_locked(now)
+        wait_sec = 0
+        for rec in (_LOGIN_ATTEMPTS.get(key), _LOGIN_IP_ATTEMPTS.get(client_ip)):
+            if not rec:
+                continue
+            locked_until = rec.get("locked_until", 0)
+            if locked_until > now:
+                wait_sec = max(wait_sec, int(locked_until - now) + 1)
+        return wait_sec
 
 
-def _record_login_failure(client_ip: str, identifier: str) -> int:
+def _record_login_failure(client_ip: str, identifier: str) -> Tuple[int, bool]:
     key = (client_ip, identifier.strip().lower())
     now = time.time()
     with _LOGIN_LOCK:
+        _prune_login_maps_locked(now)
         rec = _LOGIN_ATTEMPTS.get(key)
         if not rec or now - rec.get("first_fail", 0) > LOGIN_LOCKOUT_SECONDS:
             rec = {"count": 0, "first_fail": now, "locked_until": 0}
@@ -170,13 +190,35 @@ def _record_login_failure(client_ip: str, identifier: str) -> int:
         if rec["count"] >= LOGIN_MAX_FAILS:
             rec["locked_until"] = now + LOGIN_LOCKOUT_SECONDS
         _LOGIN_ATTEMPTS[key] = rec
-        return rec["count"]
+
+        ip_rec = _LOGIN_IP_ATTEMPTS.get(client_ip)
+        if not ip_rec or now - ip_rec.get("first_fail", 0) > LOGIN_LOCKOUT_SECONDS:
+            ip_rec = {"count": 0, "first_fail": now, "locked_until": 0}
+        ip_rec["count"] += 1
+        if ip_rec["count"] >= LOGIN_IP_MAX_FAILS:
+            ip_rec["locked_until"] = now + LOGIN_LOCKOUT_SECONDS
+        _LOGIN_IP_ATTEMPTS[client_ip] = ip_rec
+
+        locked = (rec["count"] >= LOGIN_MAX_FAILS) or (ip_rec["count"] >= LOGIN_IP_MAX_FAILS)
+        return rec["count"], locked
 
 
 def _clear_login_failures(client_ip: str, identifier: str):
     key = (client_ip, identifier.strip().lower())
     with _LOGIN_LOCK:
         _LOGIN_ATTEMPTS.pop(key, None)
+
+
+def _parse_int_param(query: Dict[str, List[str]], name: str, default: int,
+                     min_val: int = 0, max_val: int = 10000) -> int:
+    raw = query.get(name, [None])[0]
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        val = int(str(raw).strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer parameter '{name}': {raw!r}") from exc
+    return max(min_val, min(max_val, val))
 
 
 def _re_search_disposition(key: str, header: str) -> Optional[str]:
@@ -324,6 +366,29 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 self._redirect("/dashboard?error=access_denied")
             return False
+        return True
+
+    def _check_same_origin(self) -> bool:
+        """CSRF defense for older browsers (e.g. Windows 7) lacking SameSite=Lax: validates Origin/Referer against Host."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return True
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            if origin.lower() == "null":
+                self._send_json({"success": False, "error": "Forbidden: Cross-origin request blocked."}, status=403)
+                return False
+            parsed_orig = urllib.parse.urlparse(origin)
+            if parsed_orig.netloc.lower() != host:
+                self._send_json({"success": False, "error": "Forbidden: Cross-origin request blocked."}, status=403)
+                return False
+            return True
+        referer = (self.headers.get("Referer") or "").strip()
+        if referer:
+            parsed_ref = urllib.parse.urlparse(referer)
+            if parsed_ref.netloc and parsed_ref.netloc.lower() != host:
+                self._send_json({"success": False, "error": "Forbidden: Cross-origin request blocked."}, status=403)
+                return False
         return True
 
     # --- GET HANDLER ---
@@ -474,7 +539,10 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/clients":
             if not self._require_perm(user, "clients_view"): return
             q = query.get("q", [""])[0]
-            limit = int(query.get("limit", [2000])[0])
+            try:
+                limit = _parse_int_param(query, "limit", default=2000, min_val=1, max_val=10000)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400); return
             self._send_json({
                 "success": True,
                 "clients": ClientRepository.get_all(search=q, limit=limit, allowed_services=_user_scoped_services(user)),
@@ -501,6 +569,12 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             else:
                 if not self._require_perm(user, "tx_view"): return
 
+            try:
+                limit = _parse_int_param(query, "limit", default=50, min_val=1, max_val=5000)
+                offset = _parse_int_param(query, "offset", default=0, min_val=0, max_val=1000000)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400); return
+
             rows, total = TransactionRepository.get_ledger(
                 search=query.get("q", [""])[0],
                 service_code=query.get("service", [""])[0],
@@ -511,8 +585,8 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 created_by=user["username"] if mine_only else "",
                 allowed_services=user.get("allowed_services_list", ["ALL"]),
                 include_voided=(query.get("voided", ["0"])[0] == "1"),
-                limit=int(query.get("limit", [50])[0]),
-                offset=int(query.get("offset", [0])[0]),
+                limit=limit,
+                offset=offset,
             )
             self._send_json({"success": True, "rows": rows, "total": total})
             return
@@ -582,12 +656,26 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
         elif path == "/api/reports/aged-debtors":
             if not self._require_perm(user, "rep_view"): return
-            self._send_json({"success": True, "rows": ReportRepository.get_full_aged_debtors_report(query.get("date", [""])[0], allowed_services=_user_scoped_services(user))})
+            try:
+                date_str = query.get("date", [""])[0]
+                norm_d = parse_date(date_str).strftime("%Y-%m-%d") if date_str else ""
+                rows = ReportRepository.get_full_aged_debtors_report(norm_d, allowed_services=_user_scoped_services(user))
+                self._send_json({"success": True, "rows": rows})
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400)
             return
 
         elif path == "/api/reports/bank-recon":
             if not self._require_perm(user, "rep_view"): return
-            self._send_json({"success": True, "rows": ReportRepository.get_bank_reconciliation_report(query.get("start", [""])[0], query.get("end", [""])[0], allowed_services=_user_scoped_services(user))})
+            try:
+                s_raw = query.get("start", [""])[0]
+                e_raw = query.get("end", [""])[0]
+                s_norm = parse_date(s_raw).strftime("%Y-%m-%d") if s_raw else ""
+                e_norm = parse_date(e_raw).strftime("%Y-%m-%d") if e_raw else ""
+                rows = ReportRepository.get_bank_reconciliation_report(s_norm, e_norm, allowed_services=_user_scoped_services(user))
+                self._send_json({"success": True, "rows": rows})
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400)
             return
 
         elif path == "/api/reports/download-aged-debtors":
@@ -606,9 +694,15 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/reports/download-bank-recon":
             if not self._require_perm(user, "rep_export"): return
             try:
-                out_path = export_bank_reconciliation_excel(query.get("start", [""])[0], query.get("end", [""])[0], allowed_services=_user_scoped_services(user))
+                s_raw = query.get("start", [""])[0]
+                e_raw = query.get("end", [""])[0]
+                s_norm = parse_date(s_raw).strftime("%Y-%m-%d") if s_raw else ""
+                e_norm = parse_date(e_raw).strftime("%Y-%m-%d") if e_raw else ""
+                out_path = export_bank_reconciliation_excel(s_norm, e_norm, allowed_services=_user_scoped_services(user))
                 srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
                 self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"Bank_Reconciliation_Report_{srv_d}.xlsx", delete_after=True)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -772,7 +866,10 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
         elif path == "/api/settings/audit-logs":
             if not self._require_admin(user): return
-            limit = int(query.get("limit", [100])[0])
+            try:
+                limit = _parse_int_param(query, "limit", default=100, min_val=1, max_val=5000)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400); return
             self._send_json({"success": True, "logs": AuditRepository.get_recent(limit=limit)})
             return
 
@@ -817,10 +914,10 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                     AuditRepository.append_log(user["username"], "LOGIN_SUCCESS", "LAN_WEB")
                     self._send_json({"success": True, "user": user}, cookie=cookie)
                 else:
-                    fails = _record_login_failure(client_ip, ident)
-                    if fails >= LOGIN_MAX_FAILS:
+                    _, locked = _record_login_failure(client_ip, ident)
+                    if locked:
                         self._send_json(
-                            {"success": False, "error": "Too many failed login attempts. Account login locked for 5 minutes."},
+                            {"success": False, "error": "Too many failed login attempts. Login temporarily locked for 5 minutes."},
                             status=429
                         )
                     else:
@@ -832,6 +929,8 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         user = self._get_user()
         if not user:
             self._send_json({"success": False, "error": "Unauthorized session.", "auth_required": True}, status=401)
+            return
+        if not self._check_same_origin():
             return
 
         if path == "/api/logout":
@@ -1053,6 +1152,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json({"success": False, "error": err_msg}, status=err_st); return
                 if staged.get("type") != "BILLING":
                     self._send_json({"success": False, "error": "Invalid preview token type."}, status=400); return
+                if staged.get("errors"):
+                    self._send_json({
+                        "success": False,
+                        "error": f"Cannot apply billing sheet containing {len(staged['errors'])} invalid row error(s). Fix them in Excel and re-upload.",
+                        "errors": staged["errors"],
+                    }, status=400)
+                    return
 
                 allowed = _user_scoped_services(user)
                 res = apply_billing_sheet_diff(
@@ -1332,7 +1438,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
         # --- MULTIPART UPLOADS (Smart Preview Diffs + Direct Uploads + Encrypted Vault Unlock) ---
         elif "multipart/form-data" in content_type:
-            raw_b = content_type.split("boundary=")[1].split(";")[0].strip().strip('"').strip("'")
+            if "boundary=" not in content_type:
+                self._send_json({"success": False, "error": "Malformed multipart request: missing boundary parameter."}, status=400)
+                return
+            raw_b = content_type.split("boundary=", 1)[1].split(";")[0].strip().strip('"').strip("'")
+            if not raw_b:
+                self._send_json({"success": False, "error": "Malformed multipart request: empty boundary parameter."}, status=400)
+                return
             fields, files = _parse_multipart(body, raw_b.encode("utf-8"))
 
             if path == "/api/excel/preview-client-master":
@@ -1398,6 +1510,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                     "type": "BILLING",
                     "filename": fname,
                     "changes": prev["changes"],
+                    "errors": prev.get("errors", []),
                 })
                 self._send_json({
                     **prev,

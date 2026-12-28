@@ -7,6 +7,8 @@ Features:
   - Row 2 Note: Explicitly directs staff to fill from Row 6 downwards (Row 5 is the fixed sample guide row).
   - Clean human filename: `Template Invoice.xlsx` (and `Template Invoice - <DEPT>.xlsx` for department-specific workbooks).
 """
+from __future__ import annotations
+
 import os
 import secrets
 import zipfile

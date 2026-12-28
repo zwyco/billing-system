@@ -6,6 +6,8 @@ Supports:
   - Departmental "Folder-Style" service isolation
   - Personal User UI Preferences (Text Size, Theme, Density, Presets 1/2/3)
 """
+from __future__ import annotations
+
 import json
 import secrets
 import datetime

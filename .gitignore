@@ -5,6 +5,7 @@ _backups/
 *.db
 *.db-wal
 *.db-shm
+*.ebak
 
 # Legacy Archives, Build Bundles & Deployment ZIPs
 backup/

@@ -75,7 +75,7 @@
                     <a href="/api/excel/templates/department-billing" class="btn btn-primary" style="justify-content:center;">📥 Download Template Invoice</a>
                 </div>
 
-                <div style="background:#F0FDF4;padding:1.05rem;border-radius:8px;border:1px solid #BBF7D0;display:flex;flex-direction:column;justify-content:space-between;">
+                <div id="card-all-depts-tpl" style="background:#F0FDF4;padding:1.05rem;border-radius:8px;border:1px solid #BBF7D0;display:none;flex-direction:column;justify-content:space-between;">
                     <div>
                         <span class="badge badge-col">ALL DEPARTMENTS</span>
                         <h4 style="color:#166534;margin:0.4rem 0;">Template Invoice - All Departments.xlsx</h4>
@@ -179,6 +179,11 @@
             if (!res || !res.success) return;
             const cnt = document.getElementById("res-client-count");
             if (cnt) cnt.innerText = res.client_count || 0;
+            const allDeptsCard = document.getElementById("card-all-depts-tpl");
+            if (allDeptsCard && currentUser) {
+                const canAllDepts = Boolean(currentUser.is_admin) || (currentUser.allowed_services_list || []).includes("ALL");
+                allDeptsCard.style.display = canAllDepts ? "flex" : "none";
+            }
             const tbody = document.getElementById("res-dept-table-body");
             if (tbody) {
                 tbody.innerHTML = (!res.departments || res.departments.length === 0)

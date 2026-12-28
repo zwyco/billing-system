@@ -2,6 +2,8 @@
 db_engine.py — Thread-Safe SQLite Connection Manager & Auto-Migrator
 Guarantees zero-data-loss schema upgrades across future versions.
 """
+from __future__ import annotations
+
 import sqlite3
 import os
 import json

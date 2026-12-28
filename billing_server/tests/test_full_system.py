@@ -767,8 +767,11 @@ def run_all_tests():
         assert "'=1+1" in all_cells, "Formula injection NOT neutralized in Statement export!"
         assert "NET BALANCE" in all_cells and "Advance / On-Account Credit" in all_cells, "Aging box missing Advance Credit / NET BALANCE!"
         # Net balance = 500 + 300 - 700 = 100.00 (CO2 open 300.00 minus CO1 advance credit 200.00)
-        nb_idx_row = next(r for r in range(1, ws_st.max_row + 1) if ws_st.cell(r, 7).value == "NET BALANCE")
-        assert float(ws_st.cell(nb_idx_row + 1, 7).value) == 100.00, f"Aging NET BALANCE did not reconcile: {ws_st.cell(nb_idx_row + 1, 7).value}"
+        # Aging box spans Columns C..H so NET BALANCE aligns cleanly under Column H (col 8) TOTAL OUTSTANDING
+        nb_idx_row = next(r for r in range(1, ws_st.max_row + 1) if ws_st.cell(r, 8).value == "NET BALANCE")
+        assert float(ws_st.cell(nb_idx_row + 1, 8).value) == 100.00, f"Aging NET BALANCE did not reconcile: {ws_st.cell(nb_idx_row + 1, 8).value}"
+        assert ws_st.column_dimensions["F"].width >= 12.0, "Aging >90 days column too narrow (risk of #### overflow)!"
+        assert (ws_st.row_dimensions[nb_idx_row].height or 0) >= 28, "Aging header row height too short for wrapped labels!"
         wb_st.close()
         print("  [PASS] 18. Excel formula injection neutralization (=CMD|...) & combined Statement Net Balance reconciliation verified.")
 
@@ -875,6 +878,106 @@ def run_all_tests():
         )
         assert rest_res["edited_count"] == 1 and TransactionRepository.get_by_id(void_tid)["is_voided"] == 0, "Excel EDIT failed to restore voided transaction!"
         print("  [PASS] 21. Audit regression tests (cross-dept Excel leak/hijack, empty-scope catalog, scoped reports/clients, void restore) verified.")
+
+        # 22. Second-Pass Hardening Regression Tests:
+        #     - Inverted Invoice (cr>0) / Collection (dr>0) / CreditNote (dr>0) & Firm/Dept mismatch rejected
+        #     - Blank Ref. No. rejected in billing preview (no GEN-AR-6 overwrite) & 2-step apply blocked on row errors
+        #     - Inactive client not misclassified as New Client in billing preview
+        #     - Invalid ?date=bad & non-int ?limit=abc & missing multipart boundary return HTTP 400 (not 500)
+        #     - Cross-origin Origin header blocked with HTTP 403 on authenticated POST
+        #     - Malaysian +6012-3456789 phone number round-trip preserves exact value without apostrophe corruption
+        #     - Per-IP login rate limit across multiple usernames triggers HTTP 429
+        for bad_dir in (
+            {"tx_type": "Invoice", "dr": 0.0, "cr": 500.0, "firm_code": "CO1", "service_code": "AR", "ref_no": "AR-INV-CR"},
+            {"tx_type": "Collection", "dr": 500.0, "cr": 0.0, "firm_code": "CO1", "service_code": "AR", "ref_no": "ARC-COL-DR"},
+            {"tx_type": "CreditNote", "dr": 100.0, "cr": 0.0, "firm_code": "CO1", "service_code": "AR", "ref_no": "ARCN-CN-DR"},
+            {"tx_type": "Invoice", "dr": 100.0, "cr": 0.0, "firm_code": "CO2", "service_code": "AR", "ref_no": "AR-WRONGFIRM"},
+        ):
+            st_d, res_d = admin.request_json("/api/billing", "POST", {
+                "client_code": "C-101", "tx_date": "2026-06-22", "particular": "TEST", **bad_dir
+            })
+            assert st_d == 400 and not res_d["success"], f"Should reject {bad_dir}, got {st_d} {res_d}"
+
+        # Blank Ref. No. rejected as row error + inactive client C-103 NOT marked as New Client + 2-step apply blocked!
+        wb_blank = openpyxl.Workbook()
+        ws_bl = wb_blank.active
+        ws_bl.title = "Invoice"
+        ws_bl.append(["Billing Template"])
+        ws_bl.append(["Note"])
+        ws_bl.append([])
+        ws_bl.append(["No.", "Billing Firm", "Ref. No.", "Company Name", "Month", "Year", "Invoice Date", "Amount", "Statement Description", "Account / Bank", "Internal Remark"])
+        ws_bl.append(["#", "CO1", "#SAMPLE", "#SAMPLE", "JAN", 2026, "2026-01-01", 100.0, "#SAMPLE", "CASH", ""])
+        ws_bl.append([1, "CO1", "", "A&M GLOBAL HOLDINGS SDN BHD", "JUN", 2026, "2026-06-22", 150.0, "BLANK REF", "CASH", ""])
+        ws_bl.append([2, "CO2", "AUD-20260699", "CYBERTECH SOLUTIONS (M) SDN BHD", "JUN", 2026, "2026-06-22", 250.0, "INACTIVE CLIENT BILL", "CASH", ""])
+        buf_bl = io.BytesIO()
+        wb_blank.save(buf_bl)
+        wb_blank.close()
+
+        st_bl, bl_prev = admin.upload_multipart("/api/excel/preview-billing-sheet", "blank_ref.xlsx", buf_bl.getvalue(), {"service_code": "AR"})
+        assert st_bl == 200 and len(bl_prev.get("errors", [])) == 1 and "Missing Reference No" in bl_prev["errors"][0], f"Blank ref not rejected: {bl_prev}"
+        inact_chg = next((c for c in bl_prev["changes"] if c["key"] == "AUD-20260699"), None)
+        assert inact_chg is not None and not inact_chg["record"]["auto_create_client"], f"Inactive client C-103 misclassified as New Client: {inact_chg}"
+        assert "INACTIVE" in (inact_chg.get("warning") or ""), f"Missing inactive client warning: {inact_chg}"
+        # 2-step apply MUST refuse to commit preview containing row errors!
+        st_ap_err, ap_err = admin.request_json("/api/excel/apply-billing-sheet", "POST", {
+            "preview_id": bl_prev["preview_id"], "selected_ids": [inact_chg["change_id"]]
+        })
+        assert st_ap_err == 400 and not ap_err["success"], f"2-step apply should block preview with row errors: {st_ap_err} {ap_err}"
+
+        # HTTP 400 on invalid ?date=bad, non-int ?limit=abc, and missing multipart boundary=
+        st_bd, _ = admin.request_json("/api/reports/aged-debtors?date=bad-date")
+        assert st_bd == 400, f"Expected 400 on invalid aged-debtors date, got {st_bd}"
+        st_br, _ = admin.request_json("/api/reports/bank-recon?start=not-a-date")
+        assert st_br == 400, f"Expected 400 on invalid bank-recon start date, got {st_br}"
+        st_lm, _ = admin.request_json("/api/clients?limit=abc")
+        assert st_lm == 400, f"Expected 400 on non-int limit, got {st_lm}"
+        st_lo, _ = admin.request_json("/api/ledger?offset=xyz")
+        assert st_lo == 400, f"Expected 400 on non-int offset, got {st_lo}"
+
+        req_nobnd = urllib.request.Request(
+            base_url + "/api/excel/preview-client-master", data=b"junk",
+            headers={"Content-Type": "multipart/form-data"}, method="POST"
+        )
+        try:
+            admin.opener.open(req_nobnd, timeout=5)
+            assert False, "Missing multipart boundary should return 400!"
+        except urllib.error.HTTPError as e:
+            assert e.code == 400, f"Expected 400 on missing multipart boundary, got {e.code}"
+
+        # Cross-origin Origin header blocked with HTTP 403 on authenticated POST
+        req_csrf = urllib.request.Request(
+            base_url + "/api/clients", data=json.dumps({"name": "CSRF EVIL"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"}, method="POST"
+        )
+        try:
+            admin.opener.open(req_csrf, timeout=5)
+            assert False, "Cross-origin POST should return 403!"
+        except urllib.error.HTTPError as e:
+            assert e.code == 403, f"Expected 403 on cross-origin POST, got {e.code}"
+
+        # Malaysian +6012-3456789 phone number round-trip preserves exact value without apostrophe corruption
+        ClientRepository.save_or_update(code="C-MYPHONE", name="MALAYSIA PHONE TEST SDN BHD", phone="+6012-3456789")
+        st_ph, ph_xlsx, _, _ = admin.request_bytes("/api/excel/export-client-master")
+        assert st_ph == 200
+        wb_ph = openpyxl.load_workbook(io.BytesIO(ph_xlsx))
+        ws_ph = wb_ph["Client Master"]
+        ph_row = next(r for r in range(2, ws_ph.max_row + 1) if ws_ph.cell(r, 1).value == "C-MYPHONE")
+        assert ws_ph.cell(ph_row, 6).value == "+6012-3456789", f"Phone corrupted on export: {ws_ph.cell(ph_row, 6).value!r}"
+        assert ws_ph.cell(ph_row, 6).quotePrefix is True, "Phone cell should set quotePrefix=True"
+        wb_ph.close()
+        st_ph_diff, ph_diff = admin.upload_multipart("/api/excel/preview-client-master", "roundtrip_phone.xlsx", ph_xlsx)
+        assert st_ph_diff == 200 and all(c["key"] != "C-MYPHONE" for c in ph_diff["changes"]), f"Phone caused fake EDIT on round-trip: {ph_diff['changes']}"
+
+        # Per-IP login rate limit across multiple usernames triggers HTTP 429
+        ip_spray = TestClient(base_url)
+        hit_429 = False
+        for i in range(25):
+            st_sp, _ = ip_spray.request_json("/api/login", "POST", {"username": f"spray_user_{i}", "password": "wrong"})
+            if st_sp == 429:
+                hit_429 = True
+                break
+        assert hit_429, "Per-IP login rate limit failed to trigger HTTP 429 across distinct usernames!"
+        print("  [PASS] 22. Second-pass hardening (tx_type/DrCr & firm/dept checks, blank Ref rejection, 400 guards, CSRF Origin, +60 phone round-trip, per-IP rate limit) verified.")
 
         print("\n=================================================================")
         print("  ALL BILLING DESK E2E, PHASE 1 & PHASE 2 SUITES PASSED (100%)!")

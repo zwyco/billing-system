@@ -8,6 +8,7 @@ Includes:
   - Formula injection neutralization (_safe_excel_val) and race-free unique filenames
 """
 import os
+import re
 import secrets
 import zipfile
 import datetime
@@ -38,13 +39,26 @@ TITLE_FILL = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="so
 _PENNY = Decimal("0.01")
 _ZERO = Decimal("0.00")
 _FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_SAFE_PHONE_RE = re.compile(r"^\+\d[\d\s\-()]{4,}$")
 
 
 def _safe_excel_val(val: Any) -> Any:
     """Neutralizes Excel formula injection (CSV/XLSX DDE payloads) on user-supplied strings."""
     if isinstance(val, str) and val and val[0] in _FORMULA_PREFIXES:
+        if _SAFE_PHONE_RE.match(val):
+            return val
         return "'" + val
     return val
+
+
+def _set_safe_cell(ws, row: int, column: int, val: Any):
+    """Writes a formula-safe cell value, setting quotePrefix=True for international phone numbers (+60...)."""
+    safe_v = _safe_excel_val(val)
+    cell = ws.cell(row=row, column=column, value=safe_v)
+    if isinstance(val, str) and _SAFE_PHONE_RE.match(val):
+        cell.quotePrefix = True
+        cell.data_type = "s"
+    return cell
 
 
 def _unique_export_path(target_dir: str, stem: str, ext: str = ".xlsx") -> str:
@@ -84,7 +98,7 @@ def generate_statement_excel(client_code: str, as_at_date_str: str,
     ws.title = "STATEMENT"
     ws.views.sheetView[0].showGridLines = True
 
-    for idx, w in enumerate([11.5, 13.5, 28.0, 10.0, 8.0, 12.0, 12.0, 13.5], start=1):
+    for idx, w in enumerate([11.5, 13.5, 28.0, 12.0, 13.0, 14.0, 16.5, 15.0], start=1):
         ws.column_dimensions[get_column_letter(idx)].width = w
 
     cur_row = 1
@@ -222,17 +236,19 @@ def generate_statement_excel(client_code: str, as_at_date_str: str,
         ("Advance / On-Account Credit", -on_acct if on_acct > 0 else 0.0),
         ("NET BALANCE", net_due),
     ]
+    ws.row_dimensions[cur_row].height = 30
+    ws.row_dimensions[cur_row + 1].height = 20
     for idx, (lbl, amt) in enumerate(aging_cols):
-        col_pos = idx + 2
+        col_pos = idx + 3  # Columns C through H so NET BALANCE aligns cleanly under Column H (TOTAL OUTSTANDING)
         c_lbl = ws.cell(row=cur_row, column=col_pos, value=lbl)
         c_lbl.font = Font(name=F_NAME, size=8.5, bold=True)
-        c_lbl.alignment = Alignment(horizontal="center", wrap_text=True)
+        c_lbl.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         c_lbl.border = BOX_BORDER
         c_lbl.fill = HEADER_FILL
         c_val = ws.cell(row=cur_row + 1, column=col_pos, value=amt)
         c_val.font = Font(name=F_NAME, size=9, bold=(idx == len(aging_cols) - 1))
         c_val.number_format = "#,##0.00"
-        c_val.alignment = Alignment(horizontal="right")
+        c_val.alignment = Alignment(horizontal="right", vertical="center")
         c_val.border = BOX_BORDER
 
     cur_row += 3
@@ -273,6 +289,7 @@ def generate_batch_statements_zip(client_codes: List[str], as_at_date_str: str,
     os.makedirs(temp_dir, exist_ok=True)
 
     generated_paths = []
+    skipped_errors: List[str] = []
     try:
         for code in client_codes:
             try:
@@ -282,13 +299,21 @@ def generate_batch_statements_zip(client_codes: List[str], as_at_date_str: str,
                         custom_out_dir=temp_dir, allowed_services=allowed_services
                     )
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                skipped_errors.append(f"{code}: {exc}")
+
+        if not generated_paths and skipped_errors:
+            raise ValueError(f"Failed to generate any statements: {skipped_errors[0]}")
 
         zip_path = os.path.join(EXCEL_EXPORTS_DIR, f"Statements_Batch_{run_tag}.zip")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for p in generated_paths:
                 zf.write(p, arcname=os.path.basename(p))
+            if skipped_errors:
+                zf.writestr(
+                    "_SKIPPED_CLIENTS.txt",
+                    "The following clients could not be exported:\n" + "\n".join(skipped_errors) + "\n"
+                )
         return zip_path
     finally:
         for p in generated_paths:
@@ -507,17 +532,17 @@ def export_client_master_excel(allowed_services: Optional[List[str]] = None) -> 
 
     for r_idx, c in enumerate(clients, start=2):
         ws.row_dimensions[r_idx].height = 18.0
-        ws.cell(row=r_idx, column=1, value=_safe_excel_val(c["client_code"])).alignment = Alignment(horizontal="center")
-        ws.cell(row=r_idx, column=2, value=_safe_excel_val(c["company_name"]))
-        ws.cell(row=r_idx, column=3, value=_safe_excel_val(c.get("co_new") or ""))
-        ws.cell(row=r_idx, column=4, value=_safe_excel_val(c.get("attn") or ""))
-        ws.cell(row=r_idx, column=5, value=_safe_excel_val(c.get("address") or ""))
-        ws.cell(row=r_idx, column=6, value=_safe_excel_val(c.get("phone") or ""))
-        ws.cell(row=r_idx, column=7, value=_safe_excel_val(c.get("email") or ""))
+        _set_safe_cell(ws, r_idx, 1, c["client_code"]).alignment = Alignment(horizontal="center")
+        _set_safe_cell(ws, r_idx, 2, c["company_name"])
+        _set_safe_cell(ws, r_idx, 3, c.get("co_new") or "")
+        _set_safe_cell(ws, r_idx, 4, c.get("attn") or "")
+        _set_safe_cell(ws, r_idx, 5, c.get("address") or "")
+        _set_safe_cell(ws, r_idx, 6, c.get("phone") or "")
+        _set_safe_cell(ws, r_idx, 7, c.get("email") or "")
 
         cf_dict = c.get("custom_fields") or {}
         for offset, cc in enumerate(custom_cols):
-            ws.cell(row=r_idx, column=8 + offset, value=_safe_excel_val(cf_dict.get(cc["col_key"]) or ""))
+            _set_safe_cell(ws, r_idx, 8 + offset, cf_dict.get(cc["col_key"]) or "")
 
         bal_col = 8 + len(custom_cols)
         c_bal = ws.cell(row=r_idx, column=bal_col, value=float(c.get("current_balance") or 0.0))

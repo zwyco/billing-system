@@ -298,6 +298,7 @@
                 alertBox.innerHTML = `✅ <strong>Saved:</strong> ${escapeHtml(payload.ref_no)} recorded.`;
                 document.getElementById("entry-amount").value = "";
                 document.getElementById("entry-remark").value = "";
+                document.getElementById("entry-desc").value = DEPT_PARTICULARS[srv] || "";
                 updateSuggestedRef();
                 loadMyRecentEntries();
             } else {
