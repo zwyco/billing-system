@@ -11,7 +11,7 @@ import secrets
 import datetime
 from typing import Optional, Dict, Any, List
 
-from database.db_engine import get_db, hash_password
+from database.db_engine import get_db, hash_password, verify_password, PBKDF2_PREFIX
 from database.schema import (
     DEFAULT_STAFF_PERMISSIONS, ADMIN_ALL_PERMISSIONS,
     LEGACY_PERMISSION_MAP, DEFAULT_USER_PREFERENCES
@@ -173,8 +173,11 @@ def verify_credentials(identifier: str, password: str) -> Optional[Dict[str, Any
         if not user:
             return None
 
-        test_hash, _ = hash_password(password, salt=user["salt"])
-        if secrets.compare_digest(user["password_hash"], test_hash):
+        if verify_password(password, user["password_hash"], user["salt"]):
+            # Seamlessly upgrade legacy 120k-iteration hashes to 600k on successful login
+            if not str(user["password_hash"]).startswith(PBKDF2_PREFIX):
+                new_hash, new_salt = hash_password(password)
+                cur.execute("UPDATE users SET password_hash = ?, salt = ? WHERE id = ?", (new_hash, new_salt, user["id"]))
             return _format_user_profile(user)
     return None
 
@@ -248,10 +251,11 @@ def change_user_password(target_username: str, new_password: str,
         if is_self:
             if not current_password:
                 return False, "Current security PIN is required to change your own PIN."
-            test_hash, _ = hash_password(current_password, salt=user["salt"])
-            if not secrets.compare_digest(user["password_hash"], test_hash):
+            if not verify_password(current_password, user["password_hash"], user["salt"]):
                 return False, "Incorrect current security PIN."
 
         new_hash, new_salt = hash_password(new_password)
         cur.execute("UPDATE users SET password_hash = ?, salt = ? WHERE LOWER(username) = ?", (new_hash, new_salt, target_u))
+        if not is_self:
+            cur.execute("DELETE FROM sessions WHERE LOWER(username) = ?", (target_u,))
         return True, f"Security PIN for '{user['username']}' updated successfully."

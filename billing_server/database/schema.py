@@ -132,7 +132,7 @@ CREATE TABLE IF NOT EXISTS client_custom_columns (
 -- 5. Consolidated Multi-Department Transactions (Ledger)
 CREATE TABLE IF NOT EXISTS transactions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
     client_code TEXT NOT NULL,
     company_name TEXT NOT NULL,
     tx_date TEXT NOT NULL,
@@ -141,8 +141,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     tx_type TEXT NOT NULL CHECK(tx_type IN ('Invoice', 'CreditNote', 'Collection')),
     ref_no TEXT NOT NULL,
     particular TEXT,
-    dr REAL DEFAULT 0.0,
-    cr REAL DEFAULT 0.0,
+    dr REAL NOT NULL DEFAULT 0.0,
+    cr REAL NOT NULL DEFAULT 0.0,
     bank_account TEXT,
     remark TEXT,
     source_file TEXT,
@@ -154,11 +154,13 @@ CREATE TABLE IF NOT EXISTS transactions (
     created_by TEXT,
     created_at TEXT NOT NULL,
     updated_by TEXT DEFAULT '',
-    updated_at TEXT DEFAULT ''
+    updated_at TEXT DEFAULT '',
+    CHECK(dr >= 0 AND cr >= 0 AND NOT (dr > 0 AND cr > 0))
 );
 
 CREATE INDEX IF NOT EXISTS idx_tx_client_date ON transactions(client_code, tx_date);
 CREATE INDEX IF NOT EXISTS idx_tx_ref ON transactions(ref_no);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_ref_unique ON transactions(UPPER(ref_no));
 CREATE INDEX IF NOT EXISTS idx_tx_firm ON transactions(firm_code);
 CREATE INDEX IF NOT EXISTS idx_tx_service ON transactions(service_code);
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date);

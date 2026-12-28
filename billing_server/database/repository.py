@@ -13,9 +13,12 @@ import json
 import difflib
 import datetime
 import hashlib
+import threading
+from collections import defaultdict
+from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from typing import List, Dict, Any, Optional, Tuple
 
-from database.db_engine import get_db, hash_password, seed_factory_master_data
+from database.db_engine import get_db, get_connection, hash_password, seed_factory_master_data
 from database.schema import (
     DEFAULT_STAFF_PERMISSIONS, ADMIN_ALL_PERMISSIONS,
     LEGACY_PERMISSION_MAP, DEFAULT_USER_PREFERENCES
@@ -23,6 +26,25 @@ from database.schema import (
 from security.auth import normalize_permissions_dict, parse_user_preferences
 from config.master_settings import ClockGuardian, DEFAULT_COMPANIES
 from engine.fifo_aging import calculate_fifo_aging, parse_date
+
+_AUDIT_LOCK = threading.Lock()
+_PENNY = Decimal("0.01")
+_ZERO = Decimal("0.00")
+
+
+def _validate_tx_amounts(dr: Any, cr: Any) -> Tuple[float, float]:
+    try:
+        dr_dec = Decimal(str(0 if dr is None else dr)).quantize(_PENNY, rounding=ROUND_HALF_UP)
+        cr_dec = Decimal(str(0 if cr is None else cr)).quantize(_PENNY, rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError, TypeError) as exc:
+        raise ValueError("Debit and Credit amounts must be valid numbers.") from exc
+    if dr_dec < _ZERO or cr_dec < _ZERO:
+        raise ValueError("Debit and Credit amounts must be non-negative.")
+    if dr_dec > _ZERO and cr_dec > _ZERO:
+        raise ValueError("A transaction cannot have both Debit (Dr) and Credit (Cr) greater than zero.")
+    if dr_dec == _ZERO and cr_dec == _ZERO:
+        raise ValueError("Transaction amount must be greater than zero.")
+    return float(dr_dec), float(cr_dec)
 
 
 class SystemSettingsRepository:
@@ -366,6 +388,7 @@ class UserRepository:
                         raise ValueError("Security PIN must be at least 4 characters.")
                     phash, psalt = hash_password(new_pin.strip())
                     cur.execute("UPDATE users SET password_hash = ?, salt = ? WHERE id = ?", (phash, psalt, int(user_id)))
+                    cur.execute("DELETE FROM sessions WHERE LOWER(username) = ? OR LOWER(username) = ?", (uname, old_uname))
 
                 return {"id": int(user_id), "username": uname, "action": "updated"}
             else:
@@ -608,36 +631,47 @@ class TransactionRepository:
                         bank_account: str = "", remark: str = "",
                         source_file: str = "WEB_ENTRY", source_sheet: str = "",
                         source_row: int = 0, created_by: str = "staff",
-                        import_batch_id: int = 0) -> int:
+                        import_batch_id: int = 0, allow_overwrite: bool = False) -> int:
         now_iso = datetime.datetime.now().isoformat()
-        if not ref_no or not ref_no.strip():
+        ref_clean = (ref_no or "").strip()
+        if not ref_clean:
             raise ValueError("Reference No is required.")
+        if tx_type not in ("Invoice", "CreditNote", "Collection"):
+            raise ValueError(f"Invalid transaction type '{tx_type}'.")
+        norm_date = parse_date(tx_date).strftime("%Y-%m-%d")
+        dr_val, cr_val = _validate_tx_amounts(dr, cr)
+
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT id, company_name FROM clients WHERE UPPER(client_code) = UPPER(?)", (client_code.strip(),))
+            cur.execute("SELECT id, client_code, company_name FROM clients WHERE UPPER(client_code) = UPPER(?)", (client_code.strip(),))
             client_row = cur.fetchone()
             if not client_row:
                 raise ValueError(f"Client code '{client_code}' not found in Master Client Directory.")
 
             client_id = client_row["id"]
+            resolved_client_code = client_row["client_code"]
             company_name = client_row["company_name"]
-            f_up = firm_code.strip().upper()
-            s_up = service_code.strip().upper()
+            f_up = (firm_code or "").strip().upper()
+            s_up = (service_code or "").strip().upper()
 
             cur.execute("SELECT code FROM companies WHERE UPPER(code) = ?", (f_up,))
-            if not cur.fetchone():
-                cur.execute("INSERT INTO companies (code, name, is_active) VALUES (?, ?, 1)", (f_up, f_up))
-            cur.execute("SELECT code FROM departments WHERE UPPER(code) = ?", (s_up,))
-            if not cur.fetchone():
-                cur.execute(
-                    "INSERT INTO departments (code, name, firm_code, ref_prefix_inv, ref_prefix_cn, ref_prefix_col, is_active) VALUES (?, ?, ?, ?, ?, ?, 1)",
-                    (s_up, s_up, f_up, f"{s_up}-", f"{s_up}CN-", f"{s_up}C-")
-                )
+            comp_row = cur.fetchone()
+            if not comp_row:
+                raise ValueError(f"Unknown company/firm code '{f_up}'. Configure it in Settings first.")
+            f_up = comp_row["code"]
 
-            cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?)", (ref_no.strip(),))
+            cur.execute("SELECT code FROM departments WHERE UPPER(code) = ?", (s_up,))
+            dept_row = cur.fetchone()
+            if not dept_row:
+                raise ValueError(f"Unknown department/service code '{s_up}'. Configure it in Settings first.")
+            s_up = dept_row["code"]
+
+            cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?)", (ref_clean,))
             existing_tx = cur.fetchone()
 
             if existing_tx:
+                if not allow_overwrite:
+                    raise ValueError(f"Duplicate Reference No '{ref_clean}' already exists.")
                 cur.execute("""
                     UPDATE transactions SET
                         client_id = ?, client_code = ?, company_name = ?, tx_date = ?,
@@ -648,9 +682,9 @@ class TransactionRepository:
                         updated_by = ?, updated_at = ?
                     WHERE id = ?
                 """, (
-                    client_id, client_code.upper(), company_name, tx_date, f_up,
-                    s_up, tx_type, particular.strip(),
-                    float(dr or 0.0), float(cr or 0.0), bank_account.strip(), remark.strip(),
+                    client_id, resolved_client_code, company_name, norm_date, f_up,
+                    s_up, tx_type, (particular or "").strip(),
+                    dr_val, cr_val, (bank_account or "").strip(), (remark or "").strip(),
                     source_file, source_sheet, source_row, int(import_batch_id),
                     created_by, now_iso, existing_tx["id"]
                 ))
@@ -664,9 +698,9 @@ class TransactionRepository:
                         is_voided, void_reason, created_by, created_at, updated_by, updated_at
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, ?, '', '')
                 """, (
-                    client_id, client_code.upper(), company_name, tx_date, f_up,
-                    s_up, tx_type, ref_no.strip(), particular.strip(),
-                    float(dr or 0.0), float(cr or 0.0), bank_account.strip(), remark.strip(),
+                    client_id, resolved_client_code, company_name, norm_date, f_up,
+                    s_up, tx_type, ref_clean, (particular or "").strip(),
+                    dr_val, cr_val, (bank_account or "").strip(), (remark or "").strip(),
                     source_file, source_sheet, source_row, int(import_batch_id), created_by, now_iso
                 ))
                 return cur.lastrowid
@@ -677,20 +711,39 @@ class TransactionRepository:
                            particular: str, dr: float, cr: float,
                            bank_account: str, remark: str, updated_by: str) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
+        ref_clean = (ref_no or "").strip()
+        if not ref_clean:
+            raise ValueError("Reference No is required.")
+        if tx_type not in ("Invoice", "CreditNote", "Collection"):
+            raise ValueError(f"Invalid transaction type '{tx_type}'.")
+        norm_date = parse_date(tx_date).strftime("%Y-%m-%d")
+        dr_val, cr_val = _validate_tx_amounts(dr, cr)
+
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),))
             if not cur.fetchone():
                 raise ValueError("Transaction not found.")
 
-            cur.execute("SELECT id, company_name FROM clients WHERE UPPER(client_code) = UPPER(?)", (client_code.strip(),))
+            cur.execute("SELECT id, client_code, company_name FROM clients WHERE UPPER(client_code) = UPPER(?)", (client_code.strip(),))
             c_row = cur.fetchone()
             if not c_row:
                 raise ValueError(f"Client '{client_code}' not found.")
 
-            cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?) AND id != ?", (ref_no.strip(), int(tx_id)))
+            f_up = (firm_code or "").strip().upper()
+            s_up = (service_code or "").strip().upper()
+            cur.execute("SELECT code FROM companies WHERE UPPER(code) = ?", (f_up,))
+            comp_row = cur.fetchone()
+            if not comp_row:
+                raise ValueError(f"Unknown company/firm code '{f_up}'.")
+            cur.execute("SELECT code FROM departments WHERE UPPER(code) = ?", (s_up,))
+            dept_row = cur.fetchone()
+            if not dept_row:
+                raise ValueError(f"Unknown department/service code '{s_up}'.")
+
+            cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?) AND id != ?", (ref_clean, int(tx_id)))
             if cur.fetchone():
-                raise ValueError(f"Reference No '{ref_no}' is already used by another transaction.")
+                raise ValueError(f"Reference No '{ref_clean}' is already used by another transaction.")
 
             cur.execute("""
                 UPDATE transactions
@@ -700,12 +753,12 @@ class TransactionRepository:
                     updated_by = ?, updated_at = ?
                 WHERE id = ?
             """, (
-                c_row["id"], client_code.strip().upper(), c_row["company_name"], tx_date,
-                firm_code.strip().upper(), service_code.strip().upper(), tx_type, ref_no.strip(),
-                particular.strip(), float(dr or 0.0), float(cr or 0.0),
-                bank_account.strip(), remark.strip(), updated_by, now_iso, int(tx_id)
+                c_row["id"], c_row["client_code"], c_row["company_name"], norm_date,
+                comp_row["code"], dept_row["code"], tx_type, ref_clean,
+                (particular or "").strip(), dr_val, cr_val,
+                (bank_account or "").strip(), (remark or "").strip(), updated_by, now_iso, int(tx_id)
             ))
-            return {"id": int(tx_id), "ref_no": ref_no.strip()}
+            return {"id": int(tx_id), "ref_no": ref_clean}
 
     @staticmethod
     def void_or_delete_transaction(tx_id: int, username: str, reason: str = "", force_hard_delete: bool = False) -> Dict[str, Any]:
@@ -823,9 +876,10 @@ class TransactionRepository:
 
     @staticmethod
     def get_next_ref_no(service_code: str, tx_type: str, entry_date: Optional[datetime.date] = None) -> str:
-        d = entry_date or ClockGuardian.get_server_date()
-        eff_ym = ClockGuardian.get_effective_ym(d)
-        eff_year = ClockGuardian.get_effective_year()
+        d = parse_date(entry_date) if entry_date is not None else ClockGuardian.get_server_date()
+        override_year = ClockGuardian.get_accounting_year_override()
+        eff_year = override_year if override_year else d.year
+        eff_ym = f"{eff_year:04d}{d.month:02d}"
 
         with get_db() as conn:
             cur = conn.cursor()
@@ -843,10 +897,14 @@ class TransactionRepository:
                 else:
                     pfx = dept["ref_prefix_inv"] or f"{service_code.upper()}-"
 
-            cur.execute("SELECT ref_no FROM transactions WHERE ref_no LIKE ? ORDER BY id DESC LIMIT 500", (f"{pfx}%",))
+            pfx_upper = pfx.upper()
+            cur.execute("SELECT ref_no FROM transactions WHERE UPPER(ref_no) LIKE ?", (f"{pfx_upper}%",))
             max_serial = 0
+            eff_year_str = str(eff_year)
             for r in cur.fetchall():
                 ref_str = str(r[0]).strip()
+                if not ref_str.upper().startswith(pfx_upper):
+                    continue
                 tail = ref_str[len(pfx):]
                 if not tail.isdigit():
                     continue
@@ -854,16 +912,16 @@ class TransactionRepository:
                     if len(tail) >= 8 and tail[:6] == eff_ym:
                         max_serial = max(max_serial, int(tail[6:]))
                 else:
-                    if len(tail) == 8 and tail.startswith(str(eff_year)):
+                    if len(tail) == 8 and tail[:4] == eff_year_str:
                         max_serial = max(max_serial, int(tail[4:]))
-                    elif len(tail) >= 4:
-                        max_serial = max(max_serial, int(tail))
 
             next_ser = max_serial + 1
             return f"{pfx}{eff_ym}{next_ser:02d}" if ref_mode == "YYYYMM_2" else f"{pfx}{eff_year}{next_ser:04d}"
 
     @staticmethod
     def get_dashboard_summary() -> Dict[str, Any]:
+        as_at = datetime.date.today()
+        as_at_str = as_at.strftime("%Y-%m-%d")
         with get_db() as conn:
             cur = conn.cursor()
             cur.execute("""
@@ -874,7 +932,7 @@ class TransactionRepository:
 
             cur.execute("SELECT COUNT(*) as tx_count, SUM(dr) as total_dr, SUM(cr) as total_cr FROM transactions WHERE COALESCE(is_voided, 0) = 0")
             grand = dict(cur.fetchone())
-            grand_balance = (grand["total_dr"] or 0.0) - (grand["total_cr"] or 0.0)
+            grand_balance = round((grand["total_dr"] or 0.0) - (grand["total_cr"] or 0.0), 2)
 
             cur.execute("SELECT COUNT(*) FROM clients WHERE is_active = 1")
             client_count = cur.fetchone()[0]
@@ -887,29 +945,34 @@ class TransactionRepository:
             """)
             top_debtors = [dict(r) for r in cur.fetchall()]
 
-            cur.execute("SELECT DISTINCT client_code FROM transactions WHERE COALESCE(is_voided, 0) = 0")
-            all_codes = [r[0] for r in cur.fetchall()]
-            as_at = datetime.date.today()
+            # Single query instead of N+1 connections per client
+            cur.execute("""
+                SELECT * FROM transactions
+                WHERE COALESCE(is_voided, 0) = 0 AND tx_date <= ?
+                ORDER BY client_code ASC, tx_date ASC, id ASC
+            """, (as_at_str,))
+            txs_by_client: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+            for row in cur.fetchall():
+                d_row = dict(row)
+                txs_by_client[d_row["client_code"].upper()].append(d_row)
 
-            total_buckets = {"current": 0.0, "days_30": 0.0, "days_60": 0.0, "days_90": 0.0, "total": 0.0}
-            for code in all_codes:
-                txs = TransactionRepository.get_transactions_for_client(code, as_at.strftime("%Y-%m-%d"))
-                res = calculate_fifo_aging(txs, as_at)
+            total_buckets = {"current": _ZERO, "days_30": _ZERO, "days_60": _ZERO, "days_90": _ZERO, "total": _ZERO}
+            for client_txs in txs_by_client.values():
+                res = calculate_fifo_aging(client_txs, as_at)
                 for k in total_buckets:
-                    total_buckets[k] += res["buckets"][k]
+                    total_buckets[k] += Decimal(str(res["buckets"][k]))
 
-            for k in total_buckets:
-                total_buckets[k] = round(total_buckets[k], 2)
+            buckets_out = {k: float(v.quantize(_PENNY, rounding=ROUND_HALF_UP)) for k, v in total_buckets.items()}
 
             return {
                 "client_count": client_count,
                 "tx_count": grand["tx_count"] or 0,
-                "grand_dr": grand["total_dr"] or 0.0,
-                "grand_cr": grand["total_cr"] or 0.0,
+                "grand_dr": round(grand["total_dr"] or 0.0, 2),
+                "grand_cr": round(grand["total_cr"] or 0.0, 2),
                 "grand_balance": grand_balance,
                 "firm_stats": firm_stats,
                 "top_debtors": top_debtors,
-                "aging_buckets": total_buckets,
+                "aging_buckets": buckets_out,
             }
 
 
@@ -958,10 +1021,22 @@ class ImportBatchRepository:
 
             payload = json.loads(b["undo_payload_json"] or "{}")
             b_type = b["batch_type"]
+            preserved_clients: List[int] = []
+            restored_missing_rows = 0
+            warnings: List[str] = []
 
             if b_type == "CLIENTS":
                 for cid in payload.get("added_ids", []):
-                    cur.execute("DELETE FROM clients WHERE id = ?", (int(cid),))
+                    cid_int = int(cid)
+                    cur.execute("SELECT COUNT(*) FROM transactions WHERE client_id = ?", (cid_int,))
+                    tx_cnt = cur.fetchone()[0]
+                    if tx_cnt > 0:
+                        # Never delete a client that has financial transactions; deactivate instead
+                        cur.execute("UPDATE clients SET is_active = 0, updated_at = ? WHERE id = ?", (now_iso, cid_int))
+                        preserved_clients.append(cid_int)
+                        warnings.append(f"Client ID #{cid_int} has {tx_cnt} transaction(s); deactivated instead of deleted.")
+                    else:
+                        cur.execute("DELETE FROM clients WHERE id = ?", (cid_int,))
                 for snap in payload.get("previous_rows", []):
                     cur.execute("""
                         UPDATE clients SET company_name = ?, co_new = ?, attn = ?, address = ?, phone = ?, email = ?,
@@ -976,44 +1051,103 @@ class ImportBatchRepository:
                 for tid in payload.get("added_ids", []):
                     cur.execute("DELETE FROM transactions WHERE id = ?", (int(tid),))
                 for snap in payload.get("previous_rows", []):
-                    cur.execute("""
-                        UPDATE transactions SET client_id = ?, client_code = ?, company_name = ?, tx_date = ?,
-                            firm_code = ?, service_code = ?, tx_type = ?, ref_no = ?, particular = ?,
-                            dr = ?, cr = ?, bank_account = ?, remark = ?, is_voided = ?, void_reason = ?,
-                            updated_by = ?, updated_at = ?
-                        WHERE id = ?
-                    """, (
-                        snap["client_id"], snap["client_code"], snap["company_name"], snap["tx_date"],
-                        snap["firm_code"], snap["service_code"], snap["tx_type"], snap["ref_no"],
-                        snap.get("particular", ""), float(snap.get("dr") or 0), float(snap.get("cr") or 0),
-                        snap.get("bank_account", ""), snap.get("remark", ""),
-                        int(snap.get("is_voided", 0)), snap.get("void_reason", ""),
-                        username, now_iso, int(snap["id"])
-                    ))
+                    snap_id = int(snap["id"])
+                    cur.execute("SELECT id FROM transactions WHERE id = ?", (snap_id,))
+                    if cur.fetchone():
+                        cur.execute("""
+                            UPDATE transactions SET client_id = ?, client_code = ?, company_name = ?, tx_date = ?,
+                                firm_code = ?, service_code = ?, tx_type = ?, ref_no = ?, particular = ?,
+                                dr = ?, cr = ?, bank_account = ?, remark = ?, is_voided = ?, void_reason = ?,
+                                updated_by = ?, updated_at = ?
+                            WHERE id = ?
+                        """, (
+                            snap["client_id"], snap["client_code"], snap["company_name"], snap["tx_date"],
+                            snap["firm_code"], snap["service_code"], snap["tx_type"], snap["ref_no"],
+                            snap.get("particular", ""), float(snap.get("dr") or 0), float(snap.get("cr") or 0),
+                            snap.get("bank_account", ""), snap.get("remark", ""),
+                            int(snap.get("is_voided", 0)), snap.get("void_reason", ""),
+                            username, now_iso, snap_id
+                        ))
+                    else:
+                        # Row was hard-deleted after batch creation: safely re-insert if FKs and ref_no allow
+                        cur.execute("SELECT id FROM clients WHERE id = ?", (int(snap["client_id"]),))
+                        has_client = cur.fetchone() is not None
+                        cur.execute("SELECT code FROM companies WHERE code = ?", (snap["firm_code"],))
+                        has_firm = cur.fetchone() is not None
+                        cur.execute("SELECT code FROM departments WHERE code = ?", (snap["service_code"],))
+                        has_dept = cur.fetchone() is not None
+                        cur.execute("SELECT id FROM transactions WHERE UPPER(ref_no) = UPPER(?)", (snap["ref_no"],))
+                        ref_conflict = cur.fetchone() is not None
+
+                        if has_client and has_firm and has_dept and not ref_conflict:
+                            cur.execute("""
+                                INSERT INTO transactions (
+                                    id, client_id, client_code, company_name, tx_date, firm_code, service_code,
+                                    tx_type, ref_no, particular, dr, cr, bank_account, remark,
+                                    source_file, source_sheet, source_row, import_batch_id,
+                                    is_voided, void_reason, created_by, created_at, updated_by, updated_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """, (
+                                snap_id, snap["client_id"], snap["client_code"], snap["company_name"], snap["tx_date"],
+                                snap["firm_code"], snap["service_code"], snap["tx_type"], snap["ref_no"],
+                                snap.get("particular", ""), float(snap.get("dr") or 0), float(snap.get("cr") or 0),
+                                snap.get("bank_account", ""), snap.get("remark", ""),
+                                snap.get("source_file", ""), snap.get("source_sheet", ""), int(snap.get("source_row") or 0),
+                                int(snap.get("import_batch_id") or 0), int(snap.get("is_voided", 0)),
+                                snap.get("void_reason", ""), snap.get("created_by", username),
+                                snap.get("created_at") or now_iso, username, now_iso
+                            ))
+                            restored_missing_rows += 1
+                        else:
+                            warnings.append(
+                                f"Skipped restoring hard-deleted transaction #{snap_id} ({snap.get('ref_no', '')}): missing reference or conflicting ref_no."
+                            )
 
             cur.execute("UPDATE import_batches SET is_undone = 1, undone_by = ?, undone_at = ? WHERE id = ?", (username, now_iso, int(batch_id)))
-            return {"batch_id": int(batch_id), "batch_type": b_type, "filename": b["filename"]}
+            return {
+                "batch_id": int(batch_id),
+                "batch_type": b_type,
+                "filename": b["filename"],
+                "preserved_clients": preserved_clients,
+                "restored_missing_rows": restored_missing_rows,
+                "warnings": warnings,
+            }
 
 
 class ReportRepository:
     @staticmethod
     def get_full_aged_debtors_report(as_at_date: Optional[str] = None) -> List[Dict[str, Any]]:
         as_at = parse_date(as_at_date) if as_at_date else datetime.date.today()
-        clients = ClientRepository.get_all(limit=10000)
+        as_at_str = as_at.strftime("%Y-%m-%d")
+        clients = ClientRepository.get_all(limit=10000, include_inactive=True)
+
+        txs_by_client: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        with get_db() as conn:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT * FROM transactions
+                WHERE COALESCE(is_voided, 0) = 0 AND tx_date <= ?
+                ORDER BY client_code ASC, tx_date ASC, id ASC
+            """, (as_at_str,))
+            for row in cur.fetchall():
+                d_row = dict(row)
+                txs_by_client[d_row["client_code"].upper()].append(d_row)
+
         report_rows = []
         for c in clients:
-            txs = TransactionRepository.get_transactions_for_client(c["client_code"], as_at.strftime("%Y-%m-%d"))
+            txs = txs_by_client.get(c["client_code"].upper(), [])
             if not txs:
                 continue
             fifo = calculate_fifo_aging(txs, as_at)
             b = fifo["buckets"]
             net_bal = fifo["net_balance"]
-            if abs(net_bal) > 0.01 or b["total"] > 0.01:
+            if abs(Decimal(str(net_bal))) >= _PENNY or Decimal(str(b["total"])) >= _PENNY:
                 report_rows.append({
                     "client_code": c["client_code"],
                     "company_name": c["company_name"],
                     "co_new": c.get("co_new") or "",
                     "attn": c.get("attn") or "",
+                    "is_active": bool(c.get("is_active", 1)),
                     "current": b["current"],
                     "days_30": b["days_30"],
                     "days_60": b["days_60"],
@@ -1169,6 +1303,19 @@ class PresetRepository:
                         default_particular = excluded.default_particular, is_active = excluded.is_active
                 """, (d["code"], d["name"], d["firm_code"], d.get("ref_prefix_inv", ""), d.get("ref_prefix_cn", ""), d.get("ref_prefix_col", ""), d.get("ref_mode", "YYYYMM_2"), d.get("default_particular", ""), int(d.get("is_active", 1))))
 
+            if "custom_columns" in snapshot:
+                now_iso = datetime.datetime.now().isoformat()
+                cur.execute("DELETE FROM client_custom_columns")
+                for col in snapshot.get("custom_columns", []):
+                    cur.execute("""
+                        INSERT INTO client_custom_columns (col_key, col_label, placeholder, show_in_table, sort_order, is_active, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """, (
+                        col["col_key"], col["col_label"], col.get("placeholder", ""),
+                        int(col.get("show_in_table", 1)), int(col.get("sort_order", 50)),
+                        int(col.get("is_active", 1)), col.get("created_at") or now_iso
+                    ))
+
         gen = snapshot.get("general", {})
         yr = gen.get("accounting_year_override")
         if yr:
@@ -1230,7 +1377,8 @@ class PresetRepository:
                 TransactionRepository.add_transaction(
                     client_code=c_code, tx_date=dt, firm_code=firm, service_code=svc,
                     tx_type=ttype, ref_no=ref, particular=desc, dr=dr, cr=cr,
-                    bank_account=bank, source_file="DEMO_SEEDER", created_by=username
+                    bank_account=bank, source_file="DEMO_SEEDER", created_by=username,
+                    allow_overwrite=True
                 )
             return {"message": f"Loaded {len(demo_clients)} sample clients & {len(demo_txs)} multi-department transactions."}
         else:
@@ -1240,20 +1388,33 @@ class PresetRepository:
 class AuditRepository:
     @staticmethod
     def append_log(username: str, action: str, target: str = "", details: str = ""):
-        now_iso = datetime.datetime.now().isoformat()
-        with get_db() as conn:
-            cur = conn.cursor()
-            cur.execute("SELECT curr_hash FROM audit_trail ORDER BY id DESC LIMIT 1")
-            prev_row = cur.fetchone()
-            prev_hash = prev_row[0] if prev_row else "GENESIS_BLOCK"
+        with _AUDIT_LOCK:
+            now_iso = datetime.datetime.now().isoformat()
+            conn = get_connection()
+            conn.isolation_level = None
+            try:
+                conn.execute("BEGIN IMMEDIATE;")
+                cur = conn.cursor()
+                cur.execute("SELECT curr_hash FROM audit_trail ORDER BY id DESC LIMIT 1")
+                prev_row = cur.fetchone()
+                prev_hash = prev_row[0] if prev_row else "GENESIS_BLOCK"
 
-            payload = f"{now_iso}|{username}|{action}|{target}|{details}|{prev_hash}"
-            curr_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+                payload = f"{now_iso}|{username}|{action}|{target}|{details}|{prev_hash}"
+                curr_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-            cur.execute("""
-                INSERT INTO audit_trail (timestamp, username, action, target, details, prev_hash, curr_hash)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, (now_iso, username, action, target, details, prev_hash, curr_hash))
+                cur.execute("""
+                    INSERT INTO audit_trail (timestamp, username, action, target, details, prev_hash, curr_hash)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (now_iso, username, action, target, details, prev_hash, curr_hash))
+                conn.execute("COMMIT;")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK;")
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
 
     @staticmethod
     def get_recent(limit: int = 100) -> List[Dict[str, Any]]:

@@ -819,7 +819,8 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
                 particular=rec.get("particular", ""), dr=rec["dr"], cr=rec["cr"],
                 bank_account=rec.get("bank_account", ""), remark=rec.get("remark", ""),
                 source_file=filename, source_sheet=rec.get("source_sheet", ""),
-                source_row=rec.get("source_row", 0), created_by=username
+                source_row=rec.get("source_row", 0), created_by=username,
+                allow_overwrite=True
             )
             edited_cnt += 1
 

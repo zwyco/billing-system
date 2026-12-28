@@ -6,9 +6,10 @@ import sqlite3
 import os
 import json
 import hashlib
+import secrets
 import datetime
 from contextlib import contextmanager
-from typing import Generator
+from typing import Generator, Optional
 
 from config.app_config import DB_PATH
 from config.master_settings import DEFAULT_COMPANIES, DEFAULT_SERVICES, DEFAULT_BANKS, ClockGuardian
@@ -17,11 +18,14 @@ from database.schema import (
     DEFAULT_USER_PREFERENCES
 )
 
+PBKDF2_ITERATIONS = 600000
+LEGACY_PBKDF2_ITERATIONS = 120000
+PBKDF2_PREFIX = "pbkdf2_sha256$"
+
 
 def get_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=15.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA foreign_keys = ON;")
     conn.execute("PRAGMA busy_timeout = 15000;")
     return conn
@@ -40,13 +44,40 @@ def get_db() -> Generator[sqlite3.Connection, None, None]:
         conn.close()
 
 
-def hash_password(password: str, salt: str = None) -> tuple[str, str]:
+def hash_password(password: str, salt: Optional[str] = None, iterations: int = PBKDF2_ITERATIONS) -> tuple[str, str]:
     if not salt:
         salt = os.urandom(16).hex()
     pwd_bytes = password.encode("utf-8")
     salt_bytes = bytes.fromhex(salt)
-    dk = hashlib.pbkdf2_hmac("sha256", pwd_bytes, salt_bytes, 120000)
-    return dk.hex(), salt
+    dk = hashlib.pbkdf2_hmac("sha256", pwd_bytes, salt_bytes, int(iterations))
+    return f"{PBKDF2_PREFIX}{int(iterations)}${dk.hex()}", salt
+
+
+def verify_password(password: str, stored_hash: str, salt: str) -> bool:
+    """Verifies both modern 600k-iteration versioned hashes and legacy 120k-iteration raw hex hashes."""
+    if not password or not stored_hash or not salt:
+        return False
+    try:
+        salt_bytes = bytes.fromhex(salt)
+    except ValueError:
+        return False
+    pwd_bytes = password.encode("utf-8")
+
+    if stored_hash.startswith(PBKDF2_PREFIX):
+        parts = stored_hash.split("$")
+        if len(parts) != 3:
+            return False
+        try:
+            iterations = int(parts[1])
+        except ValueError:
+            return False
+        expected_hex = parts[2]
+        dk = hashlib.pbkdf2_hmac("sha256", pwd_bytes, salt_bytes, iterations).hex()
+        return secrets.compare_digest(expected_hex, dk)
+
+    # Backward compatibility with legacy 120,000-iteration raw hex hashes
+    legacy_dk = hashlib.pbkdf2_hmac("sha256", pwd_bytes, salt_bytes, LEGACY_PBKDF2_ITERATIONS).hex()
+    return secrets.compare_digest(stored_hash, legacy_dk)
 
 
 def _ensure_column(conn: sqlite3.Connection, table: str, col_name: str, col_def: str):
@@ -114,9 +145,106 @@ def seed_factory_master_data(conn: sqlite3.Connection, overwrite: bool = False):
             """, (b["firm_code"], b["bank_name"], b["account_no"], acc_name, b["label"]))
 
 
+def _migrate_transactions_table_if_needed():
+    """
+    Safely rebuilds the `transactions` table if an existing database still has
+    `ON DELETE CASCADE` or lacks the Dr/Cr CHECK constraint.
+    Uses SQLite's safe table-rebuild protocol with foreign_keys toggled outside transactions.
+    """
+    conn = sqlite3.connect(DB_PATH, timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        cur = conn.cursor()
+        cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='transactions'")
+        row = cur.fetchone()
+        if not row or not row["sql"]:
+            return
+        tx_sql_upper = row["sql"].upper()
+        needs_rebuild = (
+            "ON DELETE CASCADE" in tx_sql_upper
+            or "NOT (DR > 0 AND CR > 0)" not in tx_sql_upper
+        )
+        if not needs_rebuild:
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_ref_unique ON transactions(UPPER(ref_no));")
+            return
+
+        conn.execute("PRAGMA foreign_keys = OFF;")
+        conn.execute("BEGIN IMMEDIATE;")
+        try:
+            cur.execute("DROP TABLE IF EXISTS _transactions_new;")
+            cur.execute("""
+                CREATE TABLE _transactions_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE RESTRICT,
+                    client_code TEXT NOT NULL,
+                    company_name TEXT NOT NULL,
+                    tx_date TEXT NOT NULL,
+                    firm_code TEXT NOT NULL REFERENCES companies(code),
+                    service_code TEXT NOT NULL REFERENCES departments(code),
+                    tx_type TEXT NOT NULL CHECK(tx_type IN ('Invoice', 'CreditNote', 'Collection')),
+                    ref_no TEXT NOT NULL,
+                    particular TEXT,
+                    dr REAL NOT NULL DEFAULT 0.0,
+                    cr REAL NOT NULL DEFAULT 0.0,
+                    bank_account TEXT,
+                    remark TEXT,
+                    source_file TEXT,
+                    source_sheet TEXT,
+                    source_row INTEGER,
+                    import_batch_id INTEGER DEFAULT 0,
+                    is_voided INTEGER DEFAULT 0,
+                    void_reason TEXT DEFAULT '',
+                    created_by TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_by TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT '',
+                    CHECK(dr >= 0 AND cr >= 0 AND NOT (dr > 0 AND cr > 0))
+                )
+            """)
+            cur.execute("""
+                INSERT INTO _transactions_new (
+                    id, client_id, client_code, company_name, tx_date, firm_code, service_code,
+                    tx_type, ref_no, particular, dr, cr, bank_account, remark,
+                    source_file, source_sheet, source_row, import_batch_id,
+                    is_voided, void_reason, created_by, created_at, updated_by, updated_at
+                )
+                SELECT
+                    id, client_id, client_code, company_name, tx_date, firm_code, service_code,
+                    tx_type, ref_no, particular,
+                    COALESCE(dr, 0.0), COALESCE(cr, 0.0),
+                    bank_account, remark,
+                    source_file, source_sheet, source_row, COALESCE(import_batch_id, 0),
+                    COALESCE(is_voided, 0), COALESCE(void_reason, ''),
+                    created_by, created_at, COALESCE(updated_by, ''), COALESCE(updated_at, '')
+                FROM transactions
+            """)
+            cur.execute("DROP TABLE transactions;")
+            cur.execute("ALTER TABLE _transactions_new RENAME TO transactions;")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_tx_client_date ON transactions(client_code, tx_date);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_tx_ref ON transactions(ref_no);")
+            cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tx_ref_unique ON transactions(UPPER(ref_no));")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_tx_firm ON transactions(firm_code);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_tx_service ON transactions(service_code);")
+            cur.execute("CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(tx_date);")
+            conn.execute("COMMIT;")
+        except Exception:
+            conn.execute("ROLLBACK;")
+            raise
+        finally:
+            conn.execute("PRAGMA foreign_keys = ON;")
+
+        fk_issues = cur.execute("PRAGMA foreign_key_check(transactions);").fetchall()
+        if fk_issues:
+            raise RuntimeError(f"Foreign key check failed after transactions migration: {len(fk_issues)} issue(s).")
+    finally:
+        conn.close()
+
+
 def init_database():
-    """Initializes schema, runs non-destructive column migrations, and seeds defaults."""
+    """Initializes schema, enables WAL mode once, runs non-destructive migrations, and seeds defaults."""
     with get_db() as conn:
+        conn.execute("PRAGMA journal_mode = WAL;")
         conn.executescript(SQL_SCHEMA)
 
         # Non-destructive column upgrades for existing databases
@@ -131,6 +259,10 @@ def init_database():
         _ensure_column(conn, "users", "permissions_json", "TEXT DEFAULT '{}'")
         _ensure_column(conn, "users", "preferences_json", "TEXT DEFAULT '{}'")
 
+    # Safe table-rebuild migration for existing DBs with ON DELETE CASCADE or missing CHECK/UNIQUE
+    _migrate_transactions_table_if_needed()
+
+    with get_db() as conn:
         cur = conn.cursor()
         cur.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'")
         sess_row = cur.fetchone()

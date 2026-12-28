@@ -369,7 +369,10 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             srv = query.get("service", ["AR"])[0]
             tx_type = query.get("type", ["Invoice"])[0]
             raw_d = query.get("date", [""])[0]
-            d_val = parse_date(raw_d) if raw_d else ClockGuardian.get_server_date()
+            try:
+                d_val = parse_date(raw_d) if raw_d else ClockGuardian.get_server_date()
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400); return
             self._send_json({"success": True, "next_ref": TransactionRepository.get_next_ref_no(srv, tx_type, d_val)})
             return
 
@@ -385,8 +388,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"success": False, "error": f"Client code '{code}' not found."})
                 return
 
-            txs = TransactionRepository.get_transactions_for_client(code, as_at, firms)
-            fifo = calculate_fifo_aging(txs, parse_date(as_at))
+            try:
+                as_at_parsed = parse_date(as_at)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400); return
+
+            txs = TransactionRepository.get_transactions_for_client(code, as_at_parsed.strftime("%Y-%m-%d"), firms)
+            fifo = calculate_fifo_aging(txs, as_at_parsed)
             running_bal = 0.0
             display_txs = []
             for t in txs:

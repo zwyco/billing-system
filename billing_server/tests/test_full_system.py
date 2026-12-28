@@ -17,7 +17,10 @@ import sys
 import json
 import shutil
 import socket
+import sqlite3
+import hashlib
 import zipfile
+import datetime
 import tempfile
 import threading
 import urllib.request
@@ -343,8 +346,250 @@ def run_all_tests():
         assert row6_diff["changes"][0]["key"] == "AR-20260706", "Importer read Row 5 instead of starting from Row 6!"
         print("  [PASS] 7. 'Template Invoice.xlsx' filename, A1:D1 + J1:K1 split merges, =Invoice!A1 formula link, & strict Row 6 reader verified.")
 
+        # =====================================================================
+        # PHASE 1 REGRESSION TESTS: Backend Accounting, Schema & Concurrency
+        # =====================================================================
+        from database.repository import (
+            TransactionRepository, AuditRepository, ClientRepository,
+            ImportBatchRepository, ReportRepository, PresetRepository,
+            ClientCustomColumnRepository, UserRepository
+        )
+        from engine.fifo_aging import calculate_fifo_aging, parse_date
+        from security.auth import verify_credentials, create_session, get_session_user
+        from config.master_settings import ClockGuardian
+
+        # 8. Duplicate ref_no rejection (case-insensitive), Dr/Cr CHECK, unknown firm/dept rejection, invalid date rejection
+        code_dup, res_dup = admin.request_json("/api/billing", "POST", {
+            "client_code": "C-101", "tx_date": "2026-06-02", "firm_code": "CO1",
+            "service_code": "AR", "tx_type": "Invoice", "ref_no": "ar-20260688",
+            "particular": "DUPLICATE ATTEMPT", "dr": 100.0, "cr": 0.0
+        })
+        assert code_dup == 400 and "Duplicate Reference No" in res_dup.get("error", ""), f"Duplicate ref_no must be rejected: {code_dup} {res_dup}"
+
+        # Reject unknown firm/dept (no silent auto-insert)
+        for bad_kw in (
+            {"firm_code": "GHOST", "service_code": "AR", "ref_no": "AR-BADFIRM-1", "tx_date": "2026-06-05", "dr": 10.0, "cr": 0.0},
+            {"firm_code": "CO1", "service_code": "NOPE", "ref_no": "NOPE-BADDEPT-1", "tx_date": "2026-06-05", "dr": 10.0, "cr": 0.0},
+            {"firm_code": "CO1", "service_code": "AR", "ref_no": "AR-BADDATE-1", "tx_date": "not-a-date", "dr": 10.0, "cr": 0.0},
+            {"firm_code": "CO1", "service_code": "AR", "ref_no": "AR-NEG-1", "tx_date": "2026-06-05", "dr": -50.0, "cr": 0.0},
+            {"firm_code": "CO1", "service_code": "AR", "ref_no": "AR-BOTH-1", "tx_date": "2026-06-05", "dr": 50.0, "cr": 20.0},
+        ):
+            raised = False
+            try:
+                TransactionRepository.add_transaction(
+                    client_code="C-101", tx_type="Invoice", **bad_kw
+                )
+            except ValueError:
+                raised = True
+            assert raised, f"add_transaction should have rejected invalid input: {bad_kw}"
+
+        # Verify SQLite DB-level UNIQUE(UPPER(ref_no)), CHECK(dr/cr), and ON DELETE RESTRICT
+        with db_eng.get_db() as conn:
+            # Cannot delete C-101 because transactions reference it with ON DELETE RESTRICT
+            fk_blocked = False
+            try:
+                conn.execute("DELETE FROM clients WHERE client_code = 'C-101'")
+            except sqlite3.IntegrityError:
+                fk_blocked = True
+            assert fk_blocked, "ON DELETE RESTRICT failed to block deleting client with transactions!"
+
+            # Cannot directly insert negative dr or dr>0 AND cr>0
+            chk_blocked = False
+            try:
+                c_id = conn.execute("SELECT id FROM clients WHERE client_code = 'C-101'").fetchone()[0]
+                conn.execute("""
+                    INSERT INTO transactions (client_id, client_code, company_name, tx_date, firm_code, service_code, tx_type, ref_no, dr, cr, created_at)
+                    VALUES (?, 'C-101', 'A&M', '2026-06-05', 'CO1', 'AR', 'Invoice', 'AR-CHK-FAIL', 10.0, 5.0, '2026-06-05T00:00:00')
+                """, (c_id,))
+            except sqlite3.IntegrityError:
+                chk_blocked = True
+            assert chk_blocked, "CHECK(dr/cr) constraint failed to reject simultaneous Dr and Cr!"
+
+            # WAL mode enabled once in init_database
+            jm = conn.execute("PRAGMA journal_mode;").fetchone()[0]
+            assert str(jm).lower() == "wal", f"Expected WAL mode, got {jm}"
+        print("  [PASS] 8. Duplicate ref_no rejection, strict Dr/Cr CHECK, unknown firm/dept blocking, & ON DELETE RESTRICT verified.")
+
+        # 9. PURE_8 Year Rollover (2026 -> 2027) & entry_date.year respect
+        ClockGuardian.set_accounting_year_override(None)
+        TransactionRepository.add_transaction(
+            client_code="C-101", tx_date="2026-08-15", firm_code="CO2",
+            service_code="AUD", tx_type="Invoice", ref_no="AUD-20260005",
+            particular="AUDIT 2026", dr=1000.0, cr=0.0, created_by="admin"
+        )
+        next_2026 = TransactionRepository.get_next_ref_no("AUD", "Invoice", datetime.date(2026, 12, 1))
+        assert next_2026 == "AUD-20260006", f"Expected AUD-20260006, got {next_2026}"
+        next_2027 = TransactionRepository.get_next_ref_no("AUD", "Invoice", datetime.date(2027, 1, 5))
+        assert next_2027 == "AUD-20270001", f"PURE_8 year rollover bug! Expected AUD-20270001, got {next_2027}"
+        print("  [PASS] 9. PURE_8 year rollover (2026 -> 2027 => AUD-20270001) verified.")
+
+        # 10. Per-firm FIFO isolation (CO1 credit NEVER settles CO2 debt) + Pass 1 word-boundary regex + Decimal + parse_date
+        # 10a. parse_date handles datetime.datetime safely and raises ValueError on invalid dates
+        assert parse_date(datetime.datetime(2026, 5, 10, 14, 30, 0)) == datetime.date(2026, 5, 10)
+        try:
+            parse_date("99/99/2026")
+            assert False, "parse_date must raise ValueError on invalid date string!"
+        except ValueError:
+            pass
+
+        # 10b. CO1 overpayment/credit must NEVER settle CO2 invoice
+        cross_firm_txs = [
+            {"id": 1, "tx_date": "2026-01-10", "firm_code": "CO2", "service_code": "AUD", "ref_no": "AUD-20260010", "particular": "AUDIT FEE", "dr": 1000.00, "cr": 0.00},
+            {"id": 2, "tx_date": "2026-01-15", "firm_code": "CO1", "service_code": "AR",  "ref_no": "ARC-20260110", "particular": "ADVANCE DEPOSIT FOR AUD-20260010", "dr": 0.00, "cr": 1000.00},
+        ]
+        cf_res = calculate_fifo_aging(cross_firm_txs, datetime.date(2026, 1, 20))
+        assert cf_res["by_firm"]["CO2"]["buckets"]["total"] == 1000.00, f"CO1 credit wrongly settled CO2 debt: {cf_res}"
+        assert cf_res["by_firm"]["CO1"]["on_account_credit"] == 1000.00, f"CO1 credit should remain on-account: {cf_res}"
+        assert len(cf_res["open_invoices"]) == 1 and cf_res["open_invoices"][0]["ref_no"] == "AUD-20260010"
+
+        # 10c. Substring ref false-match test: AR-202601 vs AR-20260105, and exclude cr['ref_no']
+        substr_txs = [
+            {"id": 10, "tx_date": "2026-01-01", "firm_code": "CO1", "service_code": "AR", "ref_no": "AR-202601",   "particular": "INV SHORT", "dr": 500.00, "cr": 0.00},
+            {"id": 11, "tx_date": "2026-01-05", "firm_code": "CO1", "service_code": "AR", "ref_no": "AR-20260105", "particular": "INV LONG",  "dr": 300.00, "cr": 0.00},
+            {"id": 12, "tx_date": "2026-01-10", "firm_code": "CO1", "service_code": "AR", "ref_no": "AR-202601-PAY", "particular": "PAYMENT FOR AR-20260105", "remark": "", "dr": 0.00, "cr": 300.00},
+        ]
+        sub_res = calculate_fifo_aging(substr_txs, datetime.date(2026, 1, 15))
+        open_refs = {inv["ref_no"]: inv["open_balance"] for inv in sub_res["open_invoices"]}
+        assert open_refs == {"AR-202601": 500.00}, f"Substring ref false-matched! Open invoices: {open_refs}"
+
+        # 10d. Decimal precision: exact full settlement leaves zero ghost RM 0.00 invoices
+        dec_txs = [
+            {"id": 20, "tx_date": "2026-01-01", "firm_code": "CO1", "service_code": "AR", "ref_no": "AR-DEC-1", "particular": "FEE", "dr": 0.30, "cr": 0.00},
+            {"id": 21, "tx_date": "2026-01-02", "firm_code": "CO1", "service_code": "AR", "ref_no": "ARC-DEC-1", "particular": "PAY 1", "dr": 0.00, "cr": 0.10},
+            {"id": 22, "tx_date": "2026-01-03", "firm_code": "CO1", "service_code": "AR", "ref_no": "ARC-DEC-2", "particular": "PAY 2", "dr": 0.00, "cr": 0.20},
+        ]
+        dec_res = calculate_fifo_aging(dec_txs, datetime.date(2026, 1, 10))
+        assert dec_res["open_invoices"] == [] and dec_res["buckets"]["total"] == 0.00 and dec_res["net_balance"] == 0.00
+        print("  [PASS] 10. Per-firm FIFO isolation, Pass 1 word-boundary regex (AR-202601 vs AR-20260105), Decimal precision, & parse_date verified.")
+
+        # 11. 10 Concurrent Audit Threads -> SHA-256 hash chain remains 100% intact
+        thread_errors = []
+        def _audit_worker(idx):
+            try:
+                for step in range(5):
+                    AuditRepository.append_log(f"worker{idx}", "CONCURRENT_TEST", f"T{idx}-{step}", "stress")
+            except Exception as exc:
+                thread_errors.append(exc)
+
+        threads = [threading.Thread(target=_audit_worker, args=(i,)) for i in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not thread_errors, f"Concurrent audit threads failed: {thread_errors}"
+        ig_after = bk_eng.verify_database_and_audit_integrity()
+        assert ig_after["healthy"] and ig_after["audit_chain_intact"], f"Audit chain broken under concurrency: {ig_after}"
+        print(f"  [PASS] 11. 10 concurrent audit threads (50 parallel writes) kept SHA-256 chain 100% intact ({ig_after['audit_records_verified']} blocks verified).")
+
+        # 12. Legacy 120k PBKDF2 compatibility + 600k upgrade, session invalidation on PIN change,
+        #     Preset custom_columns restore, inactive client in Aged Debtors, safe ImportBatch undo, & CASCADE migration
+        # 12a. 600k hash format & legacy 120k backward compatibility
+        h600, s600 = db_eng.hash_password("TestPin99")
+        assert h600.startswith("pbkdf2_sha256$600000$") and db_eng.verify_password("TestPin99", h600, s600)
+        legacy_salt = os.urandom(16).hex()
+        legacy_raw = hashlib.pbkdf2_hmac("sha256", b"LegacyPin1", bytes.fromhex(legacy_salt), 120000).hex()
+        assert db_eng.verify_password("LegacyPin1", legacy_raw, legacy_salt)
+        assert not db_eng.verify_password("WrongPin", legacy_raw, legacy_salt)
+
+        # 12b. Session invalidation when UserRepository.save_user() changes new_pin
+        tok_u1 = create_session("user1")
+        assert get_session_user(tok_u1) is not None
+        UserRepository.save_user(
+            user_id=u1["id"], username="user1", display_name="AR Clerk", staff_id="ID-001",
+            is_admin=False, is_active=True, allowed_services="AR", new_pin="9991"
+        )
+        assert get_session_user(tok_u1) is None, "Active session must be invalidated when new_pin is changed!"
+
+        # 12c. PresetRepository.load_slot() restores custom_columns
+        PresetRepository.save_slot(2, "With Tax File Col", "admin")
+        cols_before = ClientCustomColumnRepository.get_all(include_inactive=True)
+        tax_col = next(c for c in cols_before if c["col_key"] == "tax_file_no")
+        ClientCustomColumnRepository.delete_column(tax_col["id"])
+        assert all(c["col_key"] != "tax_file_no" for c in ClientCustomColumnRepository.get_all(include_inactive=True))
+        PresetRepository.load_slot(2)
+        assert any(c["col_key"] == "tax_file_no" for c in ClientCustomColumnRepository.get_all(include_inactive=True)), "Preset load_slot failed to restore custom_columns!"
+
+        # 12d. Inactive client with non-zero balance still appears in Aged Debtors report & dashboard summary works
+        ClientRepository.deactivate_client("C-103")
+        aged = ReportRepository.get_full_aged_debtors_report("2026-12-31")
+        assert any(r["client_code"] == "C-103" and r["net_balance"] > 0 for r in aged), "Inactive client with balance missing from Aged Debtors!"
+        dash = TransactionRepository.get_dashboard_summary()
+        assert dash["tx_count"] > 0 and dash["aging_buckets"]["total"] >= 0
+
+        # 12e. ImportBatch undo safety: CLIENTS undo preserves client with transactions; BILLING undo restores hard-deleted row
+        cres_u = ClientRepository.save_or_update(code="C-UNDO1", name="UNDO PROTECTED CLIENT SDN BHD")
+        tx_undo_id = TransactionRepository.add_transaction(
+            client_code="C-UNDO1", tx_date="2026-06-10", firm_code="CO1",
+            service_code="AR", tx_type="Invoice", ref_no="AR-20260699",
+            particular="PROTECTED TX", dr=400.0, cr=0.0, created_by="admin"
+        )
+        cb_id = ImportBatchRepository.create_batch(
+            batch_type="CLIENTS", filename="c_test.xlsx", username="admin",
+            added_count=1, edited_count=0, deleted_count=0,
+            undo_payload={"added_ids": [cres_u["id"]], "previous_rows": []}
+        )
+        c_undo_res = ImportBatchRepository.undo_batch(cb_id, "admin")
+        assert cres_u["id"] in c_undo_res["preserved_clients"], "CLIENTS undo must preserve client with transactions!"
+        assert ClientRepository.get_by_code("C-UNDO1", include_inactive=True) is not None
+        assert TransactionRepository.get_by_id(tx_undo_id) is not None
+
+        snap_tx = TransactionRepository.get_by_id(tx_undo_id)
+        TransactionRepository.void_or_delete_transaction(tx_undo_id, "admin", force_hard_delete=True)
+        assert TransactionRepository.get_by_id(tx_undo_id) is None
+        bb_id = ImportBatchRepository.create_batch(
+            batch_type="BILLING", filename="b_test.xlsx", username="admin",
+            added_count=0, edited_count=0, deleted_count=1,
+            undo_payload={"added_ids": [], "previous_rows": [snap_tx]}
+        )
+        b_undo_res = ImportBatchRepository.undo_batch(bb_id, "admin")
+        assert b_undo_res["restored_missing_rows"] == 1
+        assert TransactionRepository.get_by_id(tx_undo_id) is not None, "BILLING undo failed to restore hard-deleted row!"
+
+        # 12f. Safe ON DELETE CASCADE -> ON DELETE RESTRICT table-rebuild migration test on an isolated legacy DB
+        legacy_dir = tempfile.mkdtemp(prefix="bdesk_legacy_mig_")
+        orig_db_path = db_eng.DB_PATH
+        try:
+            leg_db = os.path.join(legacy_dir, "legacy.db")
+            lc = sqlite3.connect(leg_db)
+            lc.executescript("""
+                CREATE TABLE companies (code TEXT PRIMARY KEY, name TEXT NOT NULL, reg_no TEXT, address TEXT, phone TEXT, email TEXT, is_active INTEGER DEFAULT 1);
+                CREATE TABLE departments (code TEXT PRIMARY KEY, name TEXT NOT NULL, firm_code TEXT NOT NULL REFERENCES companies(code), ref_prefix_inv TEXT, ref_prefix_cn TEXT, ref_prefix_col TEXT, ref_mode TEXT DEFAULT 'YYYYMM_2', default_particular TEXT, is_active INTEGER DEFAULT 1);
+                CREATE TABLE clients (id INTEGER PRIMARY KEY AUTOINCREMENT, client_code TEXT UNIQUE NOT NULL, company_name TEXT NOT NULL, co_new TEXT, attn TEXT, address TEXT, phone TEXT, email TEXT, is_active INTEGER DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+                CREATE TABLE transactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_id INTEGER NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+                    client_code TEXT NOT NULL, company_name TEXT NOT NULL, tx_date TEXT NOT NULL,
+                    firm_code TEXT NOT NULL REFERENCES companies(code), service_code TEXT NOT NULL REFERENCES departments(code),
+                    tx_type TEXT NOT NULL CHECK(tx_type IN ('Invoice', 'CreditNote', 'Collection')),
+                    ref_no TEXT NOT NULL, particular TEXT, dr REAL DEFAULT 0.0, cr REAL DEFAULT 0.0,
+                    bank_account TEXT, remark TEXT, source_file TEXT, source_sheet TEXT, source_row INTEGER,
+                    created_by TEXT, created_at TEXT NOT NULL
+                );
+                INSERT INTO companies (code, name) VALUES ('CO1', 'SAMPLE COMPANY 1 SDN BHD');
+                INSERT INTO departments (code, name, firm_code) VALUES ('AR', 'AR', 'CO1');
+                INSERT INTO clients (id, client_code, company_name, created_at, updated_at) VALUES (1, 'C-001', 'LEGACY CLIENT', '2026-01-01', '2026-01-01');
+                INSERT INTO transactions (id, client_id, client_code, company_name, tx_date, firm_code, service_code, tx_type, ref_no, dr, cr, created_at)
+                    VALUES (1, 1, 'C-001', 'LEGACY CLIENT', '2026-01-05', 'CO1', 'AR', 'Invoice', 'AR-20260101', 250.0, 0.0, '2026-01-05');
+            """)
+            lc.commit()
+            lc.close()
+
+            db_eng.DB_PATH = leg_db
+            db_eng.init_database()
+            lc2 = sqlite3.connect(leg_db)
+            new_sql = lc2.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='transactions'").fetchone()[0]
+            assert "ON DELETE RESTRICT" in new_sql.upper() and "ON DELETE CASCADE" not in new_sql.upper(), f"Migration failed: {new_sql}"
+            assert "NOT (DR > 0 AND CR > 0)" in new_sql.upper(), f"CHECK missing after migration: {new_sql}"
+            row_cnt = lc2.execute("SELECT COUNT(*) FROM transactions WHERE ref_no = 'AR-20260101'").fetchone()[0]
+            assert row_cnt == 1, "Migration lost existing transaction data!"
+            lc2.close()
+        finally:
+            db_eng.DB_PATH = orig_db_path
+            shutil.rmtree(legacy_dir, ignore_errors=True)
+        print("  [PASS] 12. 600k/120k PBKDF2, PIN-change session kill, Preset custom_columns, Inactive Aged Debtors, Safe Undo, & CASCADE->RESTRICT migration verified.")
+
         print("\n=================================================================")
-        print("  ALL BILLING DESK E2E SUITES PASSED (100% VERIFIED)!")
+        print("  ALL BILLING DESK E2E & PHASE 1 REGRESSION SUITES PASSED (100%)!")
         print("=================================================================")
     finally:
         httpd.shutdown()
