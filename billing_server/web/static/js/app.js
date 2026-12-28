@@ -84,6 +84,17 @@ function escapeHtml(str) {
 // -------------------------------------------------------------
 // GLOBAL AUTH, BRANDING, PERSONAL PREFS & NAV PERMISSIONS
 // -------------------------------------------------------------
+function formatLocalDateYMD(d = new Date()) {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, "0");
+    const day = String(d.getDate()).padStart(2, "0");
+    return `${y}-${m}-${day}`;
+}
+
+function getAuthoritativeDate() {
+    return window.serverDate || formatLocalDateYMD();
+}
+
 async function initAuthAndNav() {
     if (window.location.search.includes("error=access_denied")) {
         const container = document.querySelector(".container");
@@ -98,6 +109,7 @@ async function initAuthAndNav() {
     const res = await apiRequest("/api/current-user");
     if (!res || !res.success || !res.user) return;
     currentUser = res.user;
+    window.serverDate = res.server_date || formatLocalDateYMD();
     if (res.brand) {
         currentBrand = res.brand;
         applyBrandHeader();
@@ -603,7 +615,7 @@ async function loadClients(search = "") {
             <td class="text-right" style="white-space:nowrap;">
                 ${canEdit ? `<button class="btn btn-secondary btn-sm" onclick="editClientByIdx(${idx})">✏️ Edit</button>` : ""}
                 ${canStmt ? `<a href="/statements?code=${encodeURIComponent(c.client_code)}" class="btn btn-primary btn-sm">📄 Statement</a>` : ""}
-                ${canDel ? `<button class="btn btn-danger btn-sm" title="Deactivate" onclick="deactivateClient('${escapeHtml(c.client_code)}')">🗑️</button>` : ""}
+                ${canDel ? `<button class="btn btn-danger btn-sm" title="Deactivate" onclick="deactivateClientByIdx(${idx})">🗑️</button>` : ""}
             </td>
         </tr>`;
     }).join("");
@@ -708,6 +720,12 @@ async function saveClient() {
     }
 }
 
+async function deactivateClientByIdx(idx) {
+    const c = cachedClients[idx];
+    if (!c) return;
+    await deactivateClient(c.client_code);
+}
+
 async function deactivateClient(code) {
     if (!confirm(`Deactivate client ${code}? (Existing historical ledger entries remain safe)`)) return;
     const res = await apiRequest("/api/clients/deactivate", "POST", { code });
@@ -724,6 +742,14 @@ async function deactivateClient(code) {
 let curLedgerOffset = 0;
 const LEDGER_LIMIT = 50;
 let currentLedgerRows = [];
+let currentLedgerTotal = 0;
+
+function updateLedgerPagerButtons() {
+    const prevBtn = document.getElementById("btn-ledger-prev");
+    const nextBtn = document.getElementById("btn-ledger-next");
+    if (prevBtn) prevBtn.disabled = (curLedgerOffset <= 0);
+    if (nextBtn) nextBtn.disabled = (curLedgerOffset + LEDGER_LIMIT >= currentLedgerTotal);
+}
 
 async function loadLedger(reset = false) {
     if (reset) curLedgerOffset = 0;
@@ -742,6 +768,8 @@ async function loadLedger(reset = false) {
     const res = await apiRequest(`/api/ledger?q=${encodeURIComponent(q)}&service=${encodeURIComponent(srv)}&firm=${encodeURIComponent(firm)}&type=${encodeURIComponent(type)}&start=${startD}&end=${endD}&voided=${incVoid}&limit=${LEDGER_LIMIT}&offset=${curLedgerOffset}`);
     if (!res || !res.rows) return;
     currentLedgerRows = res.rows;
+    currentLedgerTotal = Number(res.total || 0);
+    updateLedgerPagerButtons();
 
     if (res.rows.length === 0) {
         body.innerHTML = "<tr><td colspan='11' class='text-center text-muted'>No transactions found.</td></tr>";
@@ -749,13 +777,13 @@ async function loadLedger(reset = false) {
         return;
     }
 
-    document.getElementById("ledger-pagination").innerText = `Showing ${curLedgerOffset + 1} - ${curLedgerOffset + res.rows.length} of ${res.total} records`;
+    document.getElementById("ledger-pagination").innerText = `Showing ${curLedgerOffset + 1} - ${curLedgerOffset + res.rows.length} of ${currentLedgerTotal} records`;
 
     body.innerHTML = res.rows.map((r, idx) => {
         const isVoid = Boolean(r.is_voided);
         const isOwn = currentUser && (r.created_by || "").toLowerCase() === currentUser.username.toLowerCase();
         const canEditRow = userHasPerm("tx_edit_any", r.service_code) || (userHasPerm("tx_edit_own", r.service_code) && isOwn);
-        const canDelRow = userHasPerm("tx_delete", r.service_code) || (userHasPerm("tx_edit_own", r.service_code) && isOwn);
+        const canDelRow = userHasPerm("tx_delete", r.service_code);
         const canRestore = isVoid && userHasPerm("tx_delete", r.service_code);
 
         return `
@@ -779,8 +807,16 @@ async function loadLedger(reset = false) {
     }).join("");
 }
 
-function nextLedgerPage() { curLedgerOffset += LEDGER_LIMIT; loadLedger(); }
-function prevLedgerPage() { curLedgerOffset = Math.max(0, curLedgerOffset - LEDGER_LIMIT); loadLedger(); }
+function nextLedgerPage() {
+    if (curLedgerOffset + LEDGER_LIMIT >= currentLedgerTotal) return;
+    curLedgerOffset += LEDGER_LIMIT;
+    loadLedger();
+}
+function prevLedgerPage() {
+    if (curLedgerOffset <= 0) return;
+    curLedgerOffset = Math.max(0, curLedgerOffset - LEDGER_LIMIT);
+    loadLedger();
+}
 
 // -------------------------------------------------------------
 // REPORTS & BATCH STATEMENTS
@@ -788,25 +824,27 @@ function prevLedgerPage() { curLedgerOffset = Math.max(0, curLedgerOffset - LEDG
 async function loadBossAgedDebtors() {
     const body = document.getElementById("boss-report-body");
     if (!body) return;
-    body.innerHTML = "<tr><td colspan='8' class='text-center'>Calculating FIFO aging...</td></tr>";
+    body.innerHTML = "<tr><td colspan='9' class='text-center'>Calculating FIFO aging...</td></tr>";
     const dVal = document.getElementById("boss-date") ? document.getElementById("boss-date").value : "";
-    const res = await apiRequest(`/api/reports/aged-debtors?date=${dVal}`);
+    const res = await apiRequest(`/api/reports/aged-debtors?date=${encodeURIComponent(dVal)}`);
     if (!res || !res.rows || res.rows.length === 0) {
-        body.innerHTML = "<tr><td colspan='8' class='text-center text-muted'>No outstanding balances.</td></tr>";
+        body.innerHTML = "<tr><td colspan='9' class='text-center text-muted'>No outstanding balances.</td></tr>";
         return;
     }
-    let totCur = 0, tot30 = 0, tot60 = 0, tot90 = 0, totNet = 0;
+    let totCur = 0, tot30 = 0, tot60 = 0, tot90 = 0, totAdv = 0, totNet = 0;
     body.innerHTML = res.rows.map(r => {
-        totCur += r.current; tot30 += r.days_30; tot60 += r.days_60; tot90 += r.days_90; totNet += r.net_balance;
+        const adv = Number(r.on_account_credit || 0);
+        totCur += r.current; tot30 += r.days_30; tot60 += r.days_60; tot90 += r.days_90; totAdv += adv; totNet += r.net_balance;
         return `
             <tr>
                 <td><strong>${escapeHtml(r.client_code)}</strong></td>
-                <td><strong>${escapeHtml(r.company_name)}</strong></td>
+                <td><strong>${escapeHtml(r.company_name)}</strong>${r.is_active === false ? ' <span class="badge badge-warn">Inactive</span>' : ''}</td>
                 <td>${escapeHtml(r.co_new || "-")}</td>
                 <td class="text-right">${r.current > 0 ? r.current.toLocaleString(undefined, {minimumFractionDigits: 2}) : "-"}</td>
                 <td class="text-right">${r.days_30 > 0 ? r.days_30.toLocaleString(undefined, {minimumFractionDigits: 2}) : "-"}</td>
                 <td class="text-right">${r.days_60 > 0 ? r.days_60.toLocaleString(undefined, {minimumFractionDigits: 2}) : "-"}</td>
                 <td class="text-right" style="color:var(--danger);font-weight:700;">${r.days_90 > 0 ? r.days_90.toLocaleString(undefined, {minimumFractionDigits: 2}) : "-"}</td>
+                <td class="text-right" style="color:var(--success);font-weight:600;">${adv > 0 ? "-" + adv.toLocaleString(undefined, {minimumFractionDigits: 2}) : "-"}</td>
                 <td class="text-right" style="font-weight:800;color:var(--primary-dark);">RM ${r.net_balance.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
             </tr>`;
     }).join("") + `
@@ -816,6 +854,7 @@ async function loadBossAgedDebtors() {
             <td class="text-right">RM ${tot30.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
             <td class="text-right">RM ${tot60.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
             <td class="text-right" style="color:var(--danger);">RM ${tot90.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
+            <td class="text-right" style="color:var(--success);">${totAdv > 0 ? "-RM " + totAdv.toLocaleString(undefined, {minimumFractionDigits: 2}) : "-"}</td>
             <td class="text-right" style="color:var(--primary-dark);">RM ${totNet.toLocaleString(undefined, {minimumFractionDigits: 2})}</td>
         </tr>`;
 }

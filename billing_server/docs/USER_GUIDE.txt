@@ -38,32 +38,34 @@ Key Advantage for Staff:
   http://<SERVER_IP>:8888  (e.g., http://192.168.1.100:8888)
 
 
-2. ROLE-BASED ACCESS & PERMISSION BOUNDARIES (角色划分与员工权限)
+2. ROLE-BASED ACCESS & GRANULAR PERMISSION MATRIX (角色划分与员工权限)
 --------------------------------------------------------------------------------
-To protect commercial firm confidentiality and prevent accidental modifications to 
-server settings, the system separates users into two clear roles:
+Every employee receives their own individual account (Username + Staff ID, e.g.
+`user1` / `ID-001`). Administrators assign exact Per-Module × Per-Action
+permissions and Departmental "Folder" scopes:
 
-A. General Staff (staff):
-   - Access to: Dashboard, Client Master Directory, Billing Entry, Statement Generator, 
-     Excel Bridge, and Personal PIN Change.
-   - Restricted from: Master Ledger, Boss Reports, System Settings, CMOS Year Override, 
-     and Database Backup files.
+A. General Staff (individual accounts such as user1..user4):
+   - Default access: View Client Master, Download Templates, and adjust Personal
+     Display Settings (Text Size, Row Density, Eye-Care Themes, Personal Slots 1/2/3,
+     and own Security PIN) inside [ ⚙️ Settings ].
+   - Admin can individually enable Read / Add / Edit / Delete / Download Excel /
+     Upload Excel per module (Clients, Billing & Ledger, Statements, Reports) and
+     restrict Billing/Statements to specific Department Folders (e.g. AR only).
 
 B. Administrator / Partner (admin):
-   - Access to: All Staff functions PLUS Master Ledger, Boss Aged Debtors Reports, 
-     Department Categories Manager, CMOS Clock Override, and Hot Database Backups.
+   - Full access to all departments, Boss Aged Debtors & Bank Recon Reports,
+     User Permission Matrix, System Settings, Clock Guardian, Hot Backups,
+     AES-256-GCM Encrypted Vaults, and 1-Click Excel Batch Undo.
 
 
 3. LOGGING IN SECURELY (登录系统)
 --------------------------------------------------------------------------------
 1. Open the system in Chrome or Edge.
-2. Select your role from the dropdown:
-   - General Staff (PIC) — username: "staff"
+2. Enter your assigned Username or Staff ID (e.g. "user1" or "ID-001").
 3. Enter your assigned Security PIN in the PIN field.
-   (Default initial staff PIN is provided by your firm administrator).
-4. Click [ Sign In / 登录 ].
-5. Your session will remain active throughout your work shift. If your computer 
-   is left unattended for over 120 minutes, the session will safely lock itself.
+4. Click [ Sign In / 登录 ]. (Note: 5 wrong PIN attempts lock login for 5 minutes.)
+5. Your session remains active throughout your shift and automatically locks
+   after 240 minutes (4 hours) of inactivity.
 
 
 4. EXECUTIVE DASHBOARD OVERVIEW (系统仪表板)
@@ -236,9 +238,10 @@ Q4: Where do I find the generated Excel statements?
 A4: They download directly into your browser's "Downloads" folder. They are also 
     permanently archived on the server in `billing_server/data/exports/`.
 
-Q5: Why can't I see "Master Ledger", "Boss Reports", or "Settings"?
-A5: Those modules contain partner-level financial ledgers, debt aging schedules, and 
-    server configuration. They are restricted to Administrators (Boss / Partners).
+Q5: Why can't I see certain tabs like "Reports" or Admin Settings?
+A5: Modules and actions (Read, Add, Edit, Void/Delete, Excel Export/Import) are
+    individually controlled per account by your Administrator. You can still open
+    [ ⚙️ Settings ] anytime to customize your own text size, theme, and PIN.
 ================================================================================
 END OF GENERAL STAFF USER MANUAL
 ================================================================================

@@ -531,7 +531,7 @@
 
     <script src="/static/js/app.js"></script>
     <script>
-        let allUsersList = [], allCompaniesList = [], allBanksList = [], allDeptsList = [];
+        let allUsersList = [], allCompaniesList = [], allBanksList = [], allDeptsList = [], allPresetSlots = [];
         const MATRIX_KEYS = [
             "clients_view", "clients_add", "clients_edit", "clients_delete", "clients_export", "clients_import", "clients_columns",
             "tx_view", "tx_add", "tx_edit_own", "tx_edit_any", "tx_delete", "tx_export", "tx_import",
@@ -599,6 +599,8 @@
                 currentUser.preferences = res.preferences;
                 applyVisualPreferences(res.preferences);
                 alert("Your personal display settings are saved!");
+            } else {
+                alert(res?.error || "Operation failed");
             }
         }
 
@@ -612,6 +614,8 @@
             if (res && res.success) {
                 currentUser.preferences = res.preferences;
                 renderMyPersonalSlots(res.preferences.slots || {});
+            } else {
+                alert(res?.error || "Operation failed");
             }
         }
 
@@ -621,6 +625,8 @@
                 currentUser.preferences = res.preferences;
                 applyVisualPreferences(res.preferences);
                 initPersonalSettingsUI();
+            } else {
+                alert(res?.error || "Operation failed");
             }
         }
 
@@ -630,6 +636,8 @@
                 currentUser.preferences = res.preferences;
                 applyVisualPreferences(res.preferences);
                 initPersonalSettingsUI();
+            } else {
+                alert(res?.error || "Operation failed");
             }
         }
 
@@ -664,36 +672,52 @@
             const res = await apiRequest("/api/settings/presets");
             const bar = document.getElementById("preset-slots-bar");
             if (!res || !res.slots || !bar) return;
-            bar.innerHTML = res.slots.map(s => `
+            allPresetSlots = res.slots;
+            bar.innerHTML = allPresetSlots.map((s, idx) => `
                 <div style="background:white;border:1px solid ${s.is_saved ? '#93C5FD' : 'var(--border)'};padding:0.7rem 0.9rem;border-radius:6px;display:flex;justify-content:space-between;align-items:center;gap:0.5rem;">
                     <div>
                         <div style="font-size:0.82rem;font-weight:700;">💾 Slot ${s.slot}: <span style="color:var(--primary);">${escapeHtml(s.label)}</span></div>
                         <div style="font-size:0.73rem;color:var(--text-muted);">${s.is_saved ? `Saved ${escapeHtml(s.saved_at)}` : "Empty"}</div>
                     </div>
                     <div style="display:flex;gap:0.35rem;">
-                        <button class="btn btn-primary btn-sm" onclick="savePresetSlot(${s.slot}, '${escapeHtml(s.is_saved ? s.label : 'Office Preset ' + s.slot)}')">Save ${s.slot}</button>
+                        <button class="btn btn-primary btn-sm" onclick="savePresetSlotByIdx(${idx})">Save ${s.slot}</button>
                         ${s.is_saved ? `<button class="btn btn-secondary btn-sm" onclick="loadPresetSlot(${s.slot})">Load</button>` : ""}
                     </div>
                 </div>`).join("");
         }
 
-        async function savePresetSlot(slot, curLabel) {
-            const lbl = prompt(`Save current System Settings into Slot ${slot}:`, curLabel);
+        async function savePresetSlotByIdx(idx) {
+            const s = allPresetSlots[idx];
+            if (!s) return;
+            const curLabel = s.is_saved ? s.label : `Office Preset ${s.slot}`;
+            const lbl = prompt(`Save current System Settings into Slot ${s.slot}:`, curLabel);
             if (lbl === null) return;
-            const res = await apiRequest("/api/settings/presets/save", "POST", { slot, label: lbl });
-            if (res && res.success) loadPresets();
+            const res = await apiRequest("/api/settings/presets/save", "POST", { slot: s.slot, label: lbl });
+            if (res && res.success) {
+                loadPresets();
+            } else {
+                alert(res?.error || "Operation failed");
+            }
         }
 
         async function loadPresetSlot(slot) {
             if (!confirm(`Load System Preset Slot ${slot}?`)) return;
             const res = await apiRequest("/api/settings/presets/load", "POST", { slot });
-            if (res && res.success) location.reload();
+            if (res && res.success) {
+                location.reload();
+            } else {
+                alert(res?.error || "Operation failed");
+            }
         }
 
         async function restoreFactoryDefaults() {
             if (!confirm("Restore system Companies, Banks, Departments & Brand Name to Factory Defaults? (Client & Transaction records remain untouched)")) return;
             const res = await apiRequest("/api/settings/restore-defaults", "POST", {});
-            if (res && res.success) location.reload();
+            if (res && res.success) {
+                location.reload();
+            } else {
+                alert(res?.error || "Operation failed");
+            }
         }
 
         // --- TAB 1: USERS & PER-MODULE MATRIX ---
@@ -717,7 +741,7 @@
                     <td style="font-size:0.78rem;">${u.is_admin ? "Full Admin Control" : `${activeCount} / ${MATRIX_KEYS.length} permissions enabled`}</td>
                     <td class="text-right" style="white-space:nowrap;">
                         <button class="btn btn-primary btn-sm" onclick="openUserModal(${idx})">⚙️ Matrix / Edit</button>
-                        ${!u.is_admin ? `<button class="btn btn-danger btn-sm" onclick="deleteUserAccount(${u.id}, '${escapeHtml(u.username)}')">🗑️</button>` : ""}
+                        ${!u.is_admin ? `<button class="btn btn-danger btn-sm" onclick="deleteUserAccountByIdx(${idx})">🗑️</button>` : ""}
                     </td>
                 </tr>`;
             }).join("");
@@ -811,10 +835,13 @@
             }
         }
 
-        async function deleteUserAccount(uid, uname) {
-            if (!confirm(`Delete account '${uname}'?`)) return;
-            const res = await apiRequest("/api/users/delete", "POST", { id: uid });
+        async function deleteUserAccountByIdx(idx) {
+            const u = allUsersList[idx];
+            if (!u) return;
+            if (!confirm(`Delete account '${u.username}'?`)) return;
+            const res = await apiRequest("/api/users/delete", "POST", { id: u.id });
             if (res && res.success) loadUsers();
+            else alert(res?.error || "Operation failed");
         }
 
         // --- TAB 2: BRAND, COMPANIES & BANKS ---
@@ -826,6 +853,8 @@
                 currentBrand = { brand_title: res.general.brand_title, brand_subtitle: res.general.brand_subtitle };
                 applyBrandHeader();
                 alert("System Name updated!");
+            } else {
+                alert(res?.error || "Operation failed");
             }
         }
 
@@ -853,6 +882,7 @@
                 email: document.getElementById("cm-email").value.trim(), is_active: document.getElementById("cm-active").checked ? 1 : 0
             });
             if (res && res.success) { document.getElementById("company-modal").style.display = "none"; loadCompanies(); }
+            else { alert(res?.error || "Operation failed"); }
         }
 
         async function loadBanks() {
@@ -878,10 +908,13 @@
                 account_name: document.getElementById("bm-holder").value.trim(), label: document.getElementById("bm-label").value.trim(), is_active: 1
             });
             if (res && res.success) { document.getElementById("bank-modal").style.display = "none"; loadBanks(); }
+            else { alert(res?.error || "Operation failed"); }
         }
         async function deleteBank(id) {
             if (!confirm("Delete bank account?")) return;
-            await apiRequest("/api/banks/delete", "POST", { id }); loadBanks();
+            const res = await apiRequest("/api/banks/delete", "POST", { id });
+            if (res && res.success) loadBanks();
+            else alert(res?.error || "Operation failed");
         }
 
         // --- TAB 3: DEPARTMENTS ---
@@ -913,6 +946,7 @@
                 is_active: document.getElementById("dm-active").checked ? 1 : 0
             });
             if (res && res.success) { document.getElementById("dept-modal").style.display = "none"; loadDepartments(); }
+            else { alert(res?.error || "Operation failed"); }
         }
 
         // --- TAB 4: DATA SAFETY, ENCRYPTED VAULTS, INTEGRITY & IMPORT UNDO ---
@@ -1016,27 +1050,40 @@
                 port: parseInt(document.getElementById("cfg-server-port").value || "8888")
             });
             if (res && res.success) alert(res.message);
+            else alert(res?.error || "Operation failed");
         }
 
         async function setYearOverride() {
             const res = await apiRequest("/api/settings/year-override", "POST", { year: document.getElementById("setting-override-year").value.trim() });
             if (res && res.success) alert(res.message);
+            else alert(res?.error || "Operation failed");
         }
 
         async function saveDeletePolicy() {
             const res = await apiRequest("/api/settings/general", "POST", { tx_delete_mode: document.getElementById("setting-delete-mode").value });
             if (res && res.success) alert("Delete rule updated!");
+            else alert(res?.error || "Operation failed");
         }
 
         async function manageSampleData(action) {
-            if (!confirm("Proceed? (An automatic safety backup will be created first)")) return;
+            if (action === "clear_all_business_data") {
+                const typed = prompt("⚠️ DANGER: This will wipe ALL clients and transactions (a safety backup is created first).\n\nType DELETE in uppercase to confirm:");
+                if (typed !== "DELETE") {
+                    if (typed !== null) alert("Cancelled: you must type DELETE exactly to proceed.");
+                    return;
+                }
+            } else {
+                if (!confirm("Proceed? (An automatic safety backup will be created first)")) return;
+            }
             const res = await apiRequest("/api/settings/sample-data", "POST", { action });
             if (res && res.success) { alert(res.message); loadBackups(); }
+            else { alert(res?.error || "Operation failed"); }
         }
 
         async function triggerBackup() {
             const res = await apiRequest("/api/settings/backup", "POST", {});
             if (res && res.success) { alert(`Backup Created: ${res.filename}`); loadBackups(); }
+            else { alert(res?.error || "Operation failed"); }
         }
 
         async function loadBackups() {

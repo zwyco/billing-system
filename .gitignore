@@ -1,7 +1,10 @@
-# Live Server Database, Backups, Uploads & Generated Excel Exports (Keep strictly local!)
+# Live Server Database, WAL/SHM Journals, Backups, Uploads & Generated Excel Exports (Keep strictly local!)
 billing_server/data/
 data/
 _backups/
+*.db
+*.db-wal
+*.db-shm
 
 # Legacy Archives, Build Bundles & Deployment ZIPs
 backup/
@@ -15,6 +18,7 @@ build/
 
 # Python & OS Artifacts
 __pycache__/
+*.pyc
 *.py[cod]
 *$py.class
 venv/

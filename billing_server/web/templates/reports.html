@@ -49,7 +49,8 @@
                             <th style="width:105px;">Code</th><th>Company Name</th><th style="width:160px;">SSM Reg No</th>
                             <th class="text-right">Current (0-30)</th><th class="text-right">31 - 60 Days</th>
                             <th class="text-right">61 - 90 Days</th><th class="text-right">&gt; 90 Days</th>
-                            <th class="text-right">Total Due (RM)</th>
+                            <th class="text-right">Advance / Credit</th>
+                            <th class="text-right">Net Balance (RM)</th>
                         </tr>
                     </thead>
                     <tbody id="boss-report-body"></tbody>
@@ -87,7 +88,7 @@
     <script src="/static/js/app.js"></script>
     <script>
         document.addEventListener("userReady", () => {
-            document.getElementById("boss-date").value = new Date().toISOString().split("T")[0];
+            document.getElementById("boss-date").value = getAuthoritativeDate();
             loadBossAgedDebtors();
             loadBankRecon();
         });

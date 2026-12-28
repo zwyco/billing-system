@@ -24,13 +24,23 @@ TABLE OF CONTENTS (目录):
 
 1. ADMINISTRATOR ROLE & CORE RESPONSIBILITIES (管理员职责与权限)
 --------------------------------------------------------------------------------
-As the System Administrator (logged in as "admin", default PIN: 8888), you have 
-exclusive authority over:
-* System-wide accounting year overrides.
-* Creation and modification of departmental billing categories (AR, AFS, AUD, TAX, SST, etc.).
+As the System Administrator (logged in as "admin", default initial PIN: 8888 — 
+change immediately to at least 8 characters), you control:
+* 1-Person-1-Account Staff Directory & Per-Module × Per-Action Permission Matrix
+  (separate Read / Add / Edit / Delete / Download Excel / Upload Excel checkboxes)
+  plus Departmental "Folder" isolation (e.g. AR-only, AUD+TAX, or ALL).
+* Dynamic Custom Columns on Client Master (e.g. Year End FYE, Staff PIC, Tax File No).
+* System-wide accounting year overrides (Server Clock Guardian).
+* Legal entities (CO1, CO2, CO3), bank accounts, and departmental billing categories.
 * Executive financial reports (Aged Debtors Schedule, Bank Collection Reconciliation).
-* On-demand hot database backups and disaster recovery.
-* User credential management and security audits.
+* On-demand hot database backups, AES-256-GCM encrypted off-site vaults (.ebak),
+  SHA-256 audit-chain tamper verification, 1-Click Excel Import Batch Undo, and
+  System Setting Presets (Slots 1/2/3 + Factory Restore).
+
+Note on Settings Screen:
+* Normal staff CAN open [ ⚙️ Settings ] to adjust their own Personal Display
+  Settings (Text Size 92%-125%, Row Density, Eye-Care Themes, Personal Slots 1/2/3)
+  and change their own PIN. All Admin tabs remain strictly hidden and server-blocked.
 
 
 2. SERVER CLOCK GUARDIAN & ACCOUNTING YEAR OVERRIDE (记账年份管理与时钟守护)
@@ -113,17 +123,22 @@ When generating Statements:
 5. STAFF CREDENTIALS & SECURITY PIN ADMINISTRATION (员工账号与安全密码管理)
 --------------------------------------------------------------------------------
 Security Model:
-* All passwords and PINs are encrypted using PBKDF2-HMAC-SHA256 (120,000 iterations) 
-  with a unique cryptographically random salt per user.
-* No cleartext passwords (`password_plain`) exist anywhere in the code or database.
-* PIN change requests require verification of the existing PIN to prevent shoulder-surfing.
+* All passwords and PINs are encrypted using PBKDF2-HMAC-SHA256 (600,000 iterations,
+  backward-compatible with legacy 120,000-iteration hashes) with a unique
+  cryptographically random 16-byte salt per user.
+* Administrator accounts require a minimum 8-character PIN/password when setting
+  or changing their PIN; staff accounts require at least 4 characters.
+* No cleartext passwords exist anywhere in the code or database.
+* Login rate limiting locks an IP/account pair for 5 minutes after 5 failed attempts.
+* Changing or resetting a user's PIN immediately revokes their other active sessions.
+* Active sessions automatically expire after 240 minutes (4 hours) of inactivity.
 
-Updating PINs:
-1. In [ ⚙️ Settings ], locate the "User Security PIN Management" box.
-2. To change the Admin PIN: Select "admin", enter the current PIN, enter the new PIN, 
-   and click [ Update Security PIN ].
-3. To reset a staff member's forgotten PIN: As an administrator, you have permission 
-   to override and assign a fresh PIN for the "staff" account.
+Updating PINs & Permissions:
+1. In [ ⚙️ Settings → Staff & Permissions ], click [ ⚙️ Matrix / Edit ] on any user.
+2. Assign their Department Folders (e.g. AR only, or ALL) and check exact module
+   permissions (Clients Read/Add/Edit/Delete/Excel, Billing Read/Add/Edit/Void/Excel,
+   Statements, Templates, and Reports).
+3. To reset a forgotten PIN, enter a New PIN and save — old sessions are revoked.
 
 
 6. EXECUTIVE BOSS REPORTING SUITE (老板管理报表: 账龄总表与银行对账)
@@ -199,13 +214,22 @@ How to Update the Server (4-Step Automated Process):
 9. DISASTER RECOVERY & ROLLBACK PLAN (灾难恢复与回滚指南)
 --------------------------------------------------------------------------------
 If a server hardware failure or accidental data deletion occurs:
-1. Stop the server (`start_server.py` or `BillingServer.exe`).
-2. Go to `billing_server/data/_backups/`.
-3. Pick the latest healthy backup archive (e.g. `Billing_Backup_20261120_120000.zip`).
-4. Open the `.zip` file and extract `billing_master.db`.
-5. Place `billing_master.db` into `billing_server/data/billing_master.db` (replacing the damaged file).
-6. Restart the server.
-7. Verification complete — all clients, transactions, and audit records are restored!
+1. STOP the server completely (`start_server.py` or `BillingServer.exe`).
+2. Go to your active data folder (default `billing_server/data/` or your configured
+   `custom_data_dir`) and open `_backups/`.
+3. Pick the latest healthy backup archive (e.g. `Billing_Backup_20261120_120000.zip`,
+   or unlock an off-site AES-256-GCM `.ebak` vault in Settings first).
+4. CRITICAL WAL RECOVERY STEP — DO NOT SKIP:
+   Before placing the restored database file, DELETE any leftover SQLite WAL
+   sidecar files next to `billing_master.db`:
+     - DELETE `billing_master.db-wal`
+     - DELETE `billing_master.db-shm`
+   (If stale `-wal` / `-shm` files remain from before the restore, SQLite will
+   replay old journal pages onto your restored database and corrupt it!)
+5. Extract `billing_master.db` from the `.zip` archive into your active data folder,
+   replacing the damaged `billing_master.db`.
+6. Restart the server and click [ 🔍 Verify Integrity ] in [ ⚙️ Settings → Data Safety ]
+   to confirm SQLite integrity and the SHA-256 audit hash chain are 100% healthy!
 ================================================================================
 END OF ADMINISTRATOR MANUAL
 ================================================================================

@@ -170,13 +170,20 @@ Implements strict two-pass accounting allocation:
     `DEPARTMENT_BILLING_TEMPLATE.xlsx`) with sample rows and column widths.
 
 3.5 Security & Authentication Engine (`security/`)
-* Password Hashing: PBKDF2-HMAC-SHA256 with 120,000 iterations and 16-byte random salt.
-* Password Leakage Removed: All cleartext fields and placeholder hints eliminated.
-* Verification on Change: Users must supply their current PIN to change to a new PIN.
-* Hot Online Backup Engine (`backup_engine.py`):
-  Uses SQLite's C-level Online Backup API (`src_conn.backup(dst_conn)`) to take a 
-  consistent point-in-time snapshot directly into a compressed `.zip` archive 
-  without holding database locks.
+* Password Hashing: PBKDF2-HMAC-SHA256 with 600,000 iterations and 16-byte random
+  salt (`pbkdf2_sha256$600000$<hex>`), with seamless backward compatibility and
+  auto-upgrade for legacy 120,000-iteration hashes. Admin accounts enforce >= 8 chars.
+* Sessions: Persistent SQLite sessions with 240-minute idle timeout, 300-second
+  write throttling, automatic expired-session pruning, and instant revocation of
+  other sessions upon PIN change.
+* Login Protection: In-memory rate limiting (5 failures -> 5-minute HTTP 429 lock),
+  no unauthenticated username enumeration, and standard security headers.
+* Hot Online Backup & AES-256-GCM Encrypted Vault (`backup_engine.py`):
+  Uses SQLite's C-level Online Backup API (`src_conn.backup(dst_conn)`) with
+  explicit connection timeouts and `finally:` cleanup. Off-site `.ebak` vaults use
+  standard AES-256-GCM (12-byte nonce, 600,000 PBKDF2-HMAC-SHA256 iterations,
+  `BDESK_ENC_V2`, with read-only fallback for legacy `BDESK_ENC_V1`) and stream
+  unlocked ZIPs from memory without leaving plaintext archives on disk.
 
 3.6 High-Performance Multi-Threaded LAN Server (`server/web_server.py`)
 * Built with Python's standard library `socketserver.ThreadingMixIn` and `http.server`.
@@ -231,8 +238,10 @@ How the Update Architecture Guarantees Data Safety:
    `db_engine.py` employs idempotent DDL (`CREATE TABLE IF NOT EXISTS`, `ON CONFLICT DO UPDATE`). 
    Applying new code automatically creates new tables or columns without touching 
    existing transactions.
-4. One-Click Rollback:
-   If an update fails, simply unzip the pre-update backup back into `data/billing_master.db`.
+4. One-Click Rollback (CRITICAL WAL NOTE):
+   If an update fails, STOP the server, DELETE any leftover `billing_master.db-wal`
+   and `billing_master.db-shm` sidecar files in the data directory, and then unzip
+   `billing_master.db` from the pre-update backup before restarting the server.
 
 
 ================================================================================

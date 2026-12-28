@@ -67,7 +67,7 @@
 
                     <div class="form-group">
                         <label for="entry-type">Transaction Type / 账目类型:</label>
-                        <select id="entry-type" required onchange="updateSuggestedRef()">
+                        <select id="entry-type" required onchange="handleTypeChange()">
                             <option value="Invoice">Invoice / 发票 (Debit 应收增加)</option>
                             <option value="CreditNote">Credit Note / 贷项通知单 (Credit 冲减)</option>
                             <option value="Collection">Collection / 客户付款 (Credit 收到还款)</option>
@@ -150,7 +150,18 @@
         let DEPT_PARTICULARS = {};
 
         document.addEventListener("userReady", async () => {
-            document.getElementById("entry-date").value = new Date().toISOString().split("T")[0];
+            document.getElementById("entry-date").value = getAuthoritativeDate();
+
+            const billingForm = document.getElementById("billing-form");
+            if (billingForm) {
+                billingForm.addEventListener("reset", () => {
+                    setTimeout(() => {
+                        document.getElementById("entry-date").value = getAuthoritativeDate();
+                        handleTypeChange();
+                        handleDeptChange();
+                    }, 0);
+                });
+            }
 
             const [dRes, bRes, cRes] = await Promise.all([
                 apiRequest("/api/departments?scoped=1"),
@@ -207,6 +218,13 @@
             window.location.href = `/api/excel/templates/department-billing?service=${encodeURIComponent(dept)}`;
         }
 
+        function handleTypeChange() {
+            const txType = document.getElementById("entry-type").value;
+            const bankSel = document.getElementById("entry-bank");
+            if (bankSel) bankSel.required = (txType === "Collection");
+            updateSuggestedRef();
+        }
+
         function handleDeptChange() {
             const dept = document.getElementById("entry-service").value;
             const desc = document.getElementById("entry-desc");
@@ -245,6 +263,16 @@
             const srv = document.getElementById("entry-service").value;
             const txType = document.getElementById("entry-type").value;
             const amount = parseFloat(document.getElementById("entry-amount").value);
+            const bankVal = document.getElementById("entry-bank").value;
+
+            if (txType === "Collection" && !bankVal) {
+                btn.disabled = false;
+                alertBox.style.display = "block";
+                alertBox.style.background = "#FEE2E2";
+                alertBox.style.color = "#991B1B";
+                alertBox.innerHTML = "❌ <strong>Error:</strong> Please select a Payment Account / Bank for Collection entries.";
+                return;
+            }
 
             const payload = {
                 client_code: document.getElementById("entry-client").value,
@@ -256,7 +284,7 @@
                 particular: document.getElementById("entry-desc").value.trim(),
                 dr: txType === "Invoice" ? amount : 0,
                 cr: txType !== "Invoice" ? amount : 0,
-                bank_account: document.getElementById("entry-bank").value,
+                bank_account: bankVal,
                 remark: document.getElementById("entry-remark").value.trim(),
             };
 
@@ -269,6 +297,7 @@
                 alertBox.style.color = "#166534";
                 alertBox.innerHTML = `✅ <strong>Saved:</strong> ${escapeHtml(payload.ref_no)} recorded.`;
                 document.getElementById("entry-amount").value = "";
+                document.getElementById("entry-remark").value = "";
                 updateSuggestedRef();
                 loadMyRecentEntries();
             } else {

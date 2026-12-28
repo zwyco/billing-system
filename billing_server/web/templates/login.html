@@ -33,25 +33,6 @@
             color: var(--text-muted);
             font-size: 0.85rem;
         }
-        .roster-chips {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 0.4rem;
-            margin-top: 0.45rem;
-        }
-        .roster-chip {
-            background: #F1F5F9;
-            border: 1px solid var(--border);
-            color: var(--text-main);
-            border-radius: 999px;
-            padding: 0.18rem 0.6rem;
-            font-size: 0.76rem;
-            cursor: pointer;
-        }
-        .roster-chip:hover {
-            background: var(--primary-light);
-            border-color: var(--primary);
-        }
     </style>
 </head>
 <body>
@@ -64,8 +45,7 @@
         <form id="login-form" onsubmit="handleLogin(event)">
             <div class="form-group">
                 <label for="username">Username or Staff ID / 账号或工号:</label>
-                <input type="text" id="username" placeholder="e.g. admin, user1, or ID-001" required autofocus autocomplete="username">
-                <div id="roster-box" class="roster-chips"></div>
+                <input type="text" id="username" placeholder="e.g. user1 or ID-001" required autofocus autocomplete="username">
             </div>
 
             <div class="form-group">
@@ -91,22 +71,11 @@
                 const res = await fetch("/api/public/login-roster");
                 const data = await res.json();
                 if (data && data.brand) {
-                    document.getElementById("login-brand-title").innerText = "📒 " + data.brand.brand_title;
-                    document.getElementById("login-brand-sub").innerText = data.brand.brand_subtitle || "";
-                }
-                if (data && data.users && data.users.length > 0) {
-                    document.getElementById("roster-box").innerHTML = data.users.map(u => {
-                        const tag = u.staff_id ? `${u.username} (${u.staff_id})` : u.username;
-                        return `<span class="roster-chip" onclick="pickAccount('${u.username}')">${u.is_admin ? '👑 ' : '👤 '}${tag}</span>`;
-                    }).join("");
+                    document.getElementById("login-brand-title").textContent = "📒 " + (data.brand.brand_title || "Billing Desk");
+                    document.getElementById("login-brand-sub").textContent = data.brand.brand_subtitle || "";
                 }
             } catch (e) {}
         });
-
-        function pickAccount(uname) {
-            document.getElementById("username").value = uname;
-            document.getElementById("password").focus();
-        }
 
         async function handleLogin(e) {
             e.preventDefault();

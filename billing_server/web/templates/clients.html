@@ -147,6 +147,7 @@
 
     <script src="/static/js/app.js"></script>
     <script>
+        let modalCustomColsList = [];
         document.addEventListener("userReady", () => loadClients());
 
         async function openCustomColsModal() {
@@ -158,14 +159,16 @@
             const res = await apiRequest("/api/client-columns?all=1");
             const tbody = document.getElementById("cc-list-body");
             if (!res || !res.columns || res.columns.length === 0) {
+                modalCustomColsList = [];
                 tbody.innerHTML = "<tr><td colspan='3' class='text-center text-muted'>No custom columns yet.</td></tr>";
                 return;
             }
-            tbody.innerHTML = res.columns.map(c => `
+            modalCustomColsList = res.columns;
+            tbody.innerHTML = modalCustomColsList.map((c, idx) => `
                 <tr>
                     <td><strong>${escapeHtml(c.col_label)}</strong> <small class="text-muted">(${escapeHtml(c.col_key)})</small></td>
                     <td>
-                        <input type="checkbox" ${c.show_in_table ? "checked" : ""} onchange="toggleCustomColTable(${c.id}, '${escapeHtml(c.col_label)}', '${escapeHtml(c.placeholder || '')}', this.checked)">
+                        <input type="checkbox" ${c.show_in_table ? "checked" : ""} onchange="toggleCustomColTableByIdx(${idx}, this.checked)">
                     </td>
                     <td class="text-right">
                         <button class="btn btn-danger btn-sm" onclick="removeCustomCol(${c.id})">🗑️ Remove</button>
@@ -189,14 +192,27 @@
             }
         }
 
-        async function toggleCustomColTable(id, col_label, placeholder, show_in_table) {
-            await apiRequest("/api/client-columns", "POST", { id, col_label, placeholder, show_in_table });
+        async function toggleCustomColTableByIdx(idx, show_in_table) {
+            const c = modalCustomColsList[idx];
+            if (!c) return;
+            const res = await apiRequest("/api/client-columns", "POST", {
+                id: c.id, col_label: c.col_label, placeholder: c.placeholder || "", show_in_table
+            });
+            if (!res || !res.success) {
+                alert(res ? res.error : "Operation failed");
+                await refreshCustomColsList();
+                return;
+            }
             loadClients();
         }
 
         async function removeCustomCol(id) {
             if (!confirm("Remove this custom column from Client Master display?")) return;
-            await apiRequest("/api/client-columns/delete", "POST", { id });
+            const res = await apiRequest("/api/client-columns/delete", "POST", { id });
+            if (!res || !res.success) {
+                alert(res ? res.error : "Operation failed");
+                return;
+            }
             await refreshCustomColsList();
             loadClients();
         }
