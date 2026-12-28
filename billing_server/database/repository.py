@@ -13,10 +13,12 @@ import json
 import difflib
 import datetime
 import hashlib
+import sqlite3
 import threading
+from contextlib import contextmanager
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
-from typing import List, Dict, Any, Optional, Tuple
+from typing import List, Dict, Any, Optional, Tuple, Generator
 
 from database.db_engine import get_db, get_connection, hash_password, seed_factory_master_data
 from database.schema import (
@@ -30,6 +32,16 @@ from engine.fifo_aging import calculate_fifo_aging, parse_date
 _AUDIT_LOCK = threading.Lock()
 _PENNY = Decimal("0.01")
 _ZERO = Decimal("0.00")
+
+
+@contextmanager
+def _use_conn(conn: Optional[sqlite3.Connection] = None) -> Generator[sqlite3.Connection, None, None]:
+    """Reuses an existing ACID transaction connection if supplied, otherwise opens a fresh get_db()."""
+    if conn is not None:
+        yield conn
+    else:
+        with get_db() as new_conn:
+            yield new_conn
 
 
 def _validate_tx_amounts(dr: Any, cr: Any) -> Tuple[float, float]:
@@ -187,7 +199,8 @@ class ClientCustomColumnRepository:
 
     @staticmethod
     def save_column(col_id: Optional[int], col_label: str, placeholder: str = "",
-                    show_in_table: bool = True, is_active: bool = True) -> Dict[str, Any]:
+                    show_in_table: bool = True, is_active: bool = True,
+                    conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         lbl = col_label.strip()
         if not lbl:
             raise ValueError("Column Label is required.")
@@ -196,8 +209,8 @@ class ClientCustomColumnRepository:
             raise ValueError(f"'{lbl}' is already a built-in Client Master column.")
 
         now_iso = datetime.datetime.now().isoformat()
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             if col_id:
                 cur.execute("""
                     UPDATE client_custom_columns
@@ -384,17 +397,20 @@ class UserRepository:
                     cur.execute("DELETE FROM sessions WHERE LOWER(username) = ?", (uname,))
 
                 if new_pin and new_pin.strip():
-                    if len(new_pin.strip()) < 4:
-                        raise ValueError("Security PIN must be at least 4 characters.")
-                    phash, psalt = hash_password(new_pin.strip())
+                    pin_clean = new_pin.strip()
+                    min_pin = 8 if is_admin else 4
+                    if len(pin_clean) < min_pin:
+                        raise ValueError(f"Security PIN must be at least {min_pin} characters.")
+                    phash, psalt = hash_password(pin_clean)
                     cur.execute("UPDATE users SET password_hash = ?, salt = ? WHERE id = ?", (phash, psalt, int(user_id)))
                     cur.execute("DELETE FROM sessions WHERE LOWER(username) = ? OR LOWER(username) = ?", (uname, old_uname))
 
                 return {"id": int(user_id), "username": uname, "action": "updated"}
             else:
                 pin_val = (new_pin or "").strip()
-                if len(pin_val) < 4:
-                    raise ValueError("Initial Security PIN (min. 4 chars) is required.")
+                min_pin = 8 if is_admin else 4
+                if len(pin_val) < min_pin:
+                    raise ValueError(f"Initial Security PIN (min. {min_pin} chars) is required.")
                 cur.execute("SELECT id FROM users WHERE LOWER(username) = ?", (uname,))
                 if cur.fetchone():
                     raise ValueError(f"Username '{uname}' already exists.")
@@ -447,12 +463,16 @@ class ClientRepository:
             return row[0] if row else 0
 
     @staticmethod
-    def get_all(search: Optional[str] = None, limit: int = 2000, include_inactive: bool = False) -> List[Dict[str, Any]]:
+    def get_all(search: Optional[str] = None, limit: Optional[int] = 2000, include_inactive: bool = False) -> List[Dict[str, Any]]:
         with get_db() as conn:
             cur = conn.cursor()
             active_clause = "1=1" if include_inactive else "c.is_active = 1"
+            limit_sql = " LIMIT ?" if (limit is not None and int(limit) > 0) else ""
             if search:
                 pattern = f"%{search.strip()}%"
+                params: List[Any] = [pattern, pattern, pattern, pattern, pattern]
+                if limit_sql:
+                    params.append(int(limit))
                 cur.execute(f"""
                     SELECT c.*, 
                            COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.dr ELSE 0 END), 0.0) as total_dr,
@@ -465,9 +485,10 @@ class ClientRepository:
                     WHERE {active_clause}
                       AND (c.client_code LIKE ? OR c.company_name LIKE ? OR c.co_new LIKE ? OR c.attn LIKE ? OR c.custom_fields_json LIKE ?)
                     GROUP BY c.id
-                    ORDER BY c.client_code ASC LIMIT ?
-                """, (pattern, pattern, pattern, pattern, pattern, limit))
+                    ORDER BY c.client_code ASC{limit_sql}
+                """, params)
             else:
+                params = [int(limit)] if limit_sql else []
                 cur.execute(f"""
                     SELECT c.*, 
                            COALESCE(SUM(CASE WHEN COALESCE(t.is_voided, 0) = 0 THEN t.dr ELSE 0 END), 0.0) as total_dr,
@@ -479,14 +500,15 @@ class ClientRepository:
                     LEFT JOIN transactions t ON c.id = t.client_id
                     WHERE {active_clause}
                     GROUP BY c.id
-                    ORDER BY c.client_code ASC LIMIT ?
-                """, (limit,))
+                    ORDER BY c.client_code ASC{limit_sql}
+                """, params)
             return [_unpack_client_row(row) for row in cur.fetchall()]
 
     @staticmethod
-    def get_by_code(code: str, include_inactive: bool = False) -> Optional[Dict[str, Any]]:
-        with get_db() as conn:
-            cur = conn.cursor()
+    def get_by_code(code: str, include_inactive: bool = False,
+                    conn: Optional[sqlite3.Connection] = None) -> Optional[Dict[str, Any]]:
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             q = "SELECT * FROM clients WHERE UPPER(client_code) = UPPER(?)"
             if not include_inactive:
                 q += " AND is_active = 1"
@@ -495,9 +517,10 @@ class ClientRepository:
             return _unpack_client_row(row) if row else None
 
     @staticmethod
-    def get_by_name(name: str, include_inactive: bool = False) -> Optional[Dict[str, Any]]:
-        with get_db() as conn:
-            cur = conn.cursor()
+    def get_by_name(name: str, include_inactive: bool = False,
+                    conn: Optional[sqlite3.Connection] = None) -> Optional[Dict[str, Any]]:
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             q = "SELECT * FROM clients WHERE UPPER(company_name) = UPPER(?)"
             if not include_inactive:
                 q += " AND is_active = 1"
@@ -535,9 +558,9 @@ class ClientRepository:
         return warnings[:5]
 
     @staticmethod
-    def generate_next_code() -> str:
-        with get_db() as conn:
-            cur = conn.cursor()
+    def generate_next_code(conn: Optional[sqlite3.Connection] = None) -> str:
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT client_code FROM clients")
             max_num = 100
             for row in cur.fetchall():
@@ -549,14 +572,15 @@ class ClientRepository:
     @classmethod
     def save_or_update(cls, code: Optional[str], name: str, co_new: str = "",
                        attn: str = "", address: str = "", phone: str = "",
-                       email: str = "", custom_fields: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                       email: str = "", custom_fields: Optional[Dict[str, Any]] = None,
+                       conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
         name_clean = name.strip()
         if not name_clean:
             raise ValueError("Company Name is required.")
 
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             existing = None
             if code and code.strip():
                 cur.execute("SELECT * FROM clients WHERE UPPER(client_code) = UPPER(?)", (code.strip(),))
@@ -586,7 +610,7 @@ class ClientRepository:
                 cur.execute("UPDATE transactions SET company_name = ? WHERE client_id = ?", (name_clean, c_id))
                 return {"id": c_id, "code": c_code, "action": "updated"}
             else:
-                final_code = code.strip().upper() if code and code.strip() else cls.generate_next_code()
+                final_code = code.strip().upper() if code and code.strip() else cls.generate_next_code(conn=db_conn)
                 clean_cf = {str(k): str(v or "").strip() for k, v in (custom_fields or {}).items()}
                 cur.execute("""
                     INSERT INTO clients (client_code, company_name, co_new, attn, address, phone, email, custom_fields_json, is_active, created_at, updated_at)
@@ -595,10 +619,10 @@ class ClientRepository:
                 return {"id": cur.lastrowid, "code": final_code, "action": "created"}
 
     @staticmethod
-    def deactivate_client(code: str) -> Dict[str, Any]:
+    def deactivate_client(code: str, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT id, client_code FROM clients WHERE UPPER(client_code) = UPPER(?)", (code.strip(),))
             row = cur.fetchone()
             if not row:
@@ -609,17 +633,17 @@ class ClientRepository:
 
 class TransactionRepository:
     @staticmethod
-    def get_by_id(tx_id: int) -> Optional[Dict[str, Any]]:
-        with get_db() as conn:
-            cur = conn.cursor()
+    def get_by_id(tx_id: int, conn: Optional[sqlite3.Connection] = None) -> Optional[Dict[str, Any]]:
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),))
             row = cur.fetchone()
             return dict(row) if row else None
 
     @staticmethod
-    def get_by_ref(ref_no: str) -> Optional[Dict[str, Any]]:
-        with get_db() as conn:
-            cur = conn.cursor()
+    def get_by_ref(ref_no: str, conn: Optional[sqlite3.Connection] = None) -> Optional[Dict[str, Any]]:
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT * FROM transactions WHERE UPPER(ref_no) = UPPER(?)", (ref_no.strip(),))
             row = cur.fetchone()
             return dict(row) if row else None
@@ -631,7 +655,8 @@ class TransactionRepository:
                         bank_account: str = "", remark: str = "",
                         source_file: str = "WEB_ENTRY", source_sheet: str = "",
                         source_row: int = 0, created_by: str = "staff",
-                        import_batch_id: int = 0, allow_overwrite: bool = False) -> int:
+                        import_batch_id: int = 0, allow_overwrite: bool = False,
+                        conn: Optional[sqlite3.Connection] = None) -> int:
         now_iso = datetime.datetime.now().isoformat()
         ref_clean = (ref_no or "").strip()
         if not ref_clean:
@@ -641,8 +666,8 @@ class TransactionRepository:
         norm_date = parse_date(tx_date).strftime("%Y-%m-%d")
         dr_val, cr_val = _validate_tx_amounts(dr, cr)
 
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT id, client_code, company_name FROM clients WHERE UPPER(client_code) = UPPER(?)", (client_code.strip(),))
             client_row = cur.fetchone()
             if not client_row:
@@ -709,7 +734,8 @@ class TransactionRepository:
     def update_transaction(tx_id: int, client_code: str, tx_date: str, firm_code: str,
                            service_code: str, tx_type: str, ref_no: str,
                            particular: str, dr: float, cr: float,
-                           bank_account: str, remark: str, updated_by: str) -> Dict[str, Any]:
+                           bank_account: str, remark: str, updated_by: str,
+                           conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
         ref_clean = (ref_no or "").strip()
         if not ref_clean:
@@ -719,8 +745,8 @@ class TransactionRepository:
         norm_date = parse_date(tx_date).strftime("%Y-%m-%d")
         dr_val, cr_val = _validate_tx_amounts(dr, cr)
 
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),))
             if not cur.fetchone():
                 raise ValueError("Transaction not found.")
@@ -761,12 +787,13 @@ class TransactionRepository:
             return {"id": int(tx_id), "ref_no": ref_clean}
 
     @staticmethod
-    def void_or_delete_transaction(tx_id: int, username: str, reason: str = "", force_hard_delete: bool = False) -> Dict[str, Any]:
+    def void_or_delete_transaction(tx_id: int, username: str, reason: str = "", force_hard_delete: bool = False,
+                                   conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
         now_iso = datetime.datetime.now().isoformat()
         mode = SystemSettingsRepository.get("tx_delete_mode", "soft_void")
         hard = force_hard_delete or (mode == "hard_delete")
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("SELECT * FROM transactions WHERE id = ?", (int(tx_id),))
             tx = cur.fetchone()
             if not tx:
@@ -805,7 +832,7 @@ class TransactionRepository:
                    created_by: str = "",
                    allowed_services: Optional[List[str]] = None,
                    include_voided: bool = False,
-                   limit: int = 100, offset: int = 0) -> Tuple[List[Dict[str, Any]], int]:
+                   limit: Optional[int] = 100, offset: int = 0) -> Tuple[List[Dict[str, Any]], int]:
         with get_db() as conn:
             cur = conn.cursor()
             where_clauses = ["1=1"]
@@ -848,17 +875,25 @@ class TransactionRepository:
             cur.execute(f"SELECT COUNT(*) FROM transactions WHERE {where_str}", params)
             total_count = cur.fetchone()[0]
 
-            cur.execute(f"""
-                SELECT * FROM transactions 
-                WHERE {where_str}
-                ORDER BY tx_date DESC, id DESC
-                LIMIT ? OFFSET ?
-            """, params + [limit, offset])
+            if limit is not None and int(limit) > 0:
+                cur.execute(f"""
+                    SELECT * FROM transactions 
+                    WHERE {where_str}
+                    ORDER BY tx_date DESC, id DESC
+                    LIMIT ? OFFSET ?
+                """, params + [int(limit), int(offset)])
+            else:
+                cur.execute(f"""
+                    SELECT * FROM transactions 
+                    WHERE {where_str}
+                    ORDER BY tx_date DESC, id DESC
+                """, params)
             return [dict(r) for r in cur.fetchall()], total_count
 
     @staticmethod
     def get_transactions_for_client(client_code: str, as_at_date: Optional[str] = None,
-                                    firm_codes: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+                                    firm_codes: Optional[List[str]] = None,
+                                    allowed_services: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         with get_db() as conn:
             cur = conn.cursor()
             query = "SELECT * FROM transactions WHERE UPPER(client_code) = UPPER(?) AND COALESCE(is_voided, 0) = 0"
@@ -870,6 +905,12 @@ class TransactionRepository:
                 placeholders = ",".join(["?"] * len(firm_codes))
                 query += f" AND UPPER(firm_code) IN ({placeholders})"
                 params.extend([f.upper() for f in firm_codes])
+            if allowed_services is not None and "ALL" not in allowed_services:
+                if len(allowed_services) == 0:
+                    return []
+                placeholders = ",".join(["?"] * len(allowed_services))
+                query += f" AND UPPER(service_code) IN ({placeholders})"
+                params.extend([s.upper() for s in allowed_services])
             query += " ORDER BY tx_date ASC, id ASC"
             cur.execute(query, params)
             return [dict(row) for row in cur.fetchall()]
@@ -982,10 +1023,11 @@ class ImportBatchRepository:
     @staticmethod
     def create_batch(batch_type: str, filename: str, username: str,
                      added_count: int, edited_count: int, deleted_count: int,
-                     undo_payload: Dict[str, Any]) -> int:
+                     undo_payload: Dict[str, Any],
+                     conn: Optional[sqlite3.Connection] = None) -> int:
         now_iso = datetime.datetime.now().isoformat()
-        with get_db() as conn:
-            cur = conn.cursor()
+        with _use_conn(conn) as db_conn:
+            cur = db_conn.cursor()
             cur.execute("""
                 INSERT INTO import_batches (batch_type, filename, username, created_at, added_count, edited_count, deleted_count, undo_payload_json, is_undone)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
@@ -1417,8 +1459,11 @@ class AuditRepository:
                 conn.close()
 
     @staticmethod
-    def get_recent(limit: int = 100) -> List[Dict[str, Any]]:
+    def get_recent(limit: Optional[int] = 100) -> List[Dict[str, Any]]:
         with get_db() as conn:
             cur = conn.cursor()
-            cur.execute("SELECT * FROM audit_trail ORDER BY id DESC LIMIT ?", (limit,))
+            if limit is not None and int(limit) > 0:
+                cur.execute("SELECT * FROM audit_trail ORDER BY id DESC LIMIT ?", (int(limit),))
+            else:
+                cur.execute("SELECT * FROM audit_trail ORDER BY id DESC")
             return [dict(r) for r in cur.fetchall()]

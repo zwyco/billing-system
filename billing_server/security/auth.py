@@ -184,8 +184,11 @@ def verify_credentials(identifier: str, password: str) -> Optional[Dict[str, Any
 
 def create_session(username: str) -> str:
     token = secrets.token_hex(32)
-    now_iso = datetime.datetime.now().isoformat()
+    now = datetime.datetime.now()
+    now_iso = now.isoformat()
+    cutoff_iso = (now - datetime.timedelta(minutes=SESSION_TIMEOUT_MINUTES)).isoformat()
     with get_db() as conn:
+        conn.execute("DELETE FROM sessions WHERE last_active < ?", (cutoff_iso,))
         conn.execute("""
             INSERT OR REPLACE INTO sessions (token, username, created_at, last_active)
             VALUES (?, ?, ?, ?)
@@ -212,11 +215,14 @@ def get_session_user(token: Optional[str]) -> Optional[Dict[str, Any]]:
             return None
 
         last_active = datetime.datetime.fromisoformat(row["last_active"])
-        if (now - last_active).total_seconds() / 60.0 > SESSION_TIMEOUT_MINUTES:
+        elapsed_sec = (now - last_active).total_seconds()
+        if elapsed_sec / 60.0 > SESSION_TIMEOUT_MINUTES:
             cur.execute("DELETE FROM sessions WHERE token = ?", (token,))
             return None
 
-        cur.execute("UPDATE sessions SET last_active = ? WHERE token = ?", (now_iso, token))
+        # Throttle session writes to avoid unnecessary write contention on every GET request
+        if elapsed_sec > 300.0:
+            cur.execute("UPDATE sessions SET last_active = ? WHERE token = ?", (now_iso, token))
         profile = _format_user_profile(row)
         profile["token"] = token
         return profile
@@ -242,6 +248,9 @@ def change_user_password(target_username: str, new_password: str,
         if not user:
             return False, f"User '{target_username}' not found."
 
+        if bool(user["is_admin"]) and len(new_password) < 8:
+            return False, "Administrator PIN/password must be at least 8 characters."
+
         is_admin = requesting_user.get("is_admin", False) if requesting_user else False
         is_self = requesting_user and requesting_user.get("username", "").lower() == target_u
 
@@ -256,6 +265,10 @@ def change_user_password(target_username: str, new_password: str,
 
         new_hash, new_salt = hash_password(new_password)
         cur.execute("UPDATE users SET password_hash = ?, salt = ? WHERE LOWER(username) = ?", (new_hash, new_salt, target_u))
-        if not is_self:
+
+        caller_token = requesting_user.get("token") if requesting_user else None
+        if is_self and caller_token:
+            cur.execute("DELETE FROM sessions WHERE LOWER(username) = ? AND token != ?", (target_u, caller_token))
+        else:
             cur.execute("DELETE FROM sessions WHERE LOWER(username) = ?", (target_u,))
         return True, f"Security PIN for '{user['username']}' updated successfully."

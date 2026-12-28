@@ -18,6 +18,7 @@ from database.repository import (
     ClientRepository, ClientCustomColumnRepository, TransactionRepository,
     AuditRepository, DepartmentRepository, BankRepository, ImportBatchRepository
 )
+from engine.fifo_aging import parse_date
 
 
 def _clean_str(val) -> str:
@@ -49,41 +50,53 @@ def _is_sample_row(*vals: str) -> bool:
     return False
 
 
-def _parse_excel_date(val) -> str:
-    if isinstance(val, (datetime.date, datetime.datetime)):
+def _parse_excel_date(val) -> Optional[str]:
+    """Strictly parses an Excel date cell into YYYY-MM-DD; returns None if blank or unparseable."""
+    if val is None:
+        return None
+    if isinstance(val, datetime.datetime):
+        return val.date().strftime("%Y-%m-%d")
+    if isinstance(val, datetime.date):
         return val.strftime("%Y-%m-%d")
     if isinstance(val, (int, float)):
-        try:
-            if 1000 < val < 100000:
-                base = datetime.date(1899, 12, 30)
-                return (base + datetime.timedelta(days=int(val))).strftime("%Y-%m-%d")
-        except Exception:
-            pass
+        if 1000 < val < 100000:
+            base = datetime.date(1899, 12, 30)
+            return (base + datetime.timedelta(days=int(val))).strftime("%Y-%m-%d")
+        return None
     s = _clean_str(val)
     if not s:
-        return datetime.date.today().strftime("%Y-%m-%d")
+        return None
     for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%Y/%m/%d", "%d-%m-%Y", "%m/%d/%Y"):
         try:
             return datetime.datetime.strptime(s, fmt).strftime("%Y-%m-%d")
-        except Exception:
+        except ValueError:
             pass
-    return datetime.date.today().strftime("%Y-%m-%d")
+    return None
 
 
 def _parse_float(val) -> float:
+    """Parses a non-negative monetary amount; raises ValueError on negative or invalid numeric values."""
     if val is None:
         return 0.0
+    if isinstance(val, bool):
+        raise ValueError(f"Invalid numeric amount: {val!r}")
     if isinstance(val, (int, float)):
-        return round(float(val), 2)
+        num = round(float(val), 2)
+        if num < 0:
+            raise ValueError(f"Negative amount ({num}) is not allowed.")
+        return num
     s = _clean_str(val).replace(",", "").replace("RM", "").replace("rm", "").replace("$", "").replace(" ", "")
     if s == "-" or not s:
         return 0.0
     if s.startswith("(") and s.endswith(")"):
-        s = "-" + s[1:-1]
+        raise ValueError(f"Negative amount ({val}) is not allowed.")
     try:
-        return round(float(s), 2)
-    except Exception:
-        return 0.0
+        num = round(float(s), 2)
+    except ValueError as exc:
+        raise ValueError(f"Invalid monetary amount: {val!r}") from exc
+    if num < 0:
+        raise ValueError(f"Negative amount ({num}) is not allowed.")
+    return num
 
 
 # ===========================================================================
@@ -318,73 +331,78 @@ def preview_client_master_diff(file_path: str, detect_missing_deletes: bool = Fa
 
 def apply_client_master_diff(changes: List[Dict[str, Any]], selected_ids: Optional[List[str]],
                              new_custom_columns: List[str], filename: str, username: str,
-                             can_add: bool = True, can_edit: bool = True, can_delete: bool = False,
+                             can_add: bool = False, can_edit: bool = False, can_delete: bool = False,
                              can_manage_cols: bool = False) -> Dict[str, Any]:
     sel_set = set(selected_ids) if selected_ids is not None else {c["change_id"] for c in changes}
-
-    if can_manage_cols and new_custom_columns:
-        for lbl in new_custom_columns:
-            try:
-                ClientCustomColumnRepository.save_column(None, lbl)
-            except Exception:
-                pass
 
     added_ids = []
     previous_rows = []
     added_cnt = edited_cnt = deleted_cnt = skipped_perm = 0
-
-    for chg in changes:
-        if chg["change_id"] not in sel_set:
-            continue
-        act = chg["action"]
-        rec = chg["record"]
-
-        if act == "ADD":
-            if not can_add:
-                skipped_perm += 1
-                continue
-            res = ClientRepository.save_or_update(
-                code=rec.get("code"), name=rec["name"], co_new=rec.get("co_new", ""),
-                attn=rec.get("attn", ""), address=rec.get("address", ""),
-                phone=rec.get("phone", ""), email=rec.get("email", ""),
-                custom_fields=rec.get("custom_fields", {})
-            )
-            if res["action"] == "created":
-                added_ids.append(res["id"])
-            added_cnt += 1
-
-        elif act == "EDIT":
-            if not can_edit:
-                skipped_perm += 1
-                continue
-            prev = ClientRepository.get_by_code(rec["code"], include_inactive=True)
-            if prev:
-                previous_rows.append(prev)
-            ClientRepository.save_or_update(
-                code=rec["code"], name=rec["name"], co_new=rec.get("co_new", ""),
-                attn=rec.get("attn", ""), address=rec.get("address", ""),
-                phone=rec.get("phone", ""), email=rec.get("email", ""),
-                custom_fields=rec.get("custom_fields", {})
-            )
-            edited_cnt += 1
-
-        elif act == "DELETE":
-            if not can_delete:
-                skipped_perm += 1
-                continue
-            prev = ClientRepository.get_by_code(rec["code"], include_inactive=True)
-            if prev:
-                previous_rows.append(prev)
-            ClientRepository.deactivate_client(rec["code"])
-            deleted_cnt += 1
-
     batch_id = 0
-    if added_cnt + edited_cnt + deleted_cnt > 0:
-        batch_id = ImportBatchRepository.create_batch(
-            batch_type="CLIENTS", filename=filename, username=username,
-            added_count=added_cnt, edited_count=edited_cnt, deleted_count=deleted_cnt,
-            undo_payload={"added_ids": added_ids, "previous_rows": previous_rows}
-        )
+
+    # Single ACID SQLite transaction: any mid-import failure rolls back the entire batch cleanly
+    with get_db() as conn:
+        if can_manage_cols and new_custom_columns:
+            for lbl in new_custom_columns:
+                try:
+                    ClientCustomColumnRepository.save_column(None, lbl, conn=conn)
+                except ValueError:
+                    pass
+
+        for chg in changes:
+            if chg["change_id"] not in sel_set:
+                continue
+            act = chg["action"]
+            rec = chg["record"]
+
+            if act == "ADD":
+                if not can_add:
+                    skipped_perm += 1
+                    continue
+                res = ClientRepository.save_or_update(
+                    code=rec.get("code"), name=rec["name"], co_new=rec.get("co_new", ""),
+                    attn=rec.get("attn", ""), address=rec.get("address", ""),
+                    phone=rec.get("phone", ""), email=rec.get("email", ""),
+                    custom_fields=rec.get("custom_fields", {}), conn=conn
+                )
+                if res["action"] == "created":
+                    added_ids.append(res["id"])
+                added_cnt += 1
+
+            elif act == "EDIT":
+                if not can_edit:
+                    skipped_perm += 1
+                    continue
+                prev = ClientRepository.get_by_code(rec["code"], include_inactive=True, conn=conn)
+                if prev:
+                    previous_rows.append(prev)
+                ClientRepository.save_or_update(
+                    code=rec["code"], name=rec["name"], co_new=rec.get("co_new", ""),
+                    attn=rec.get("attn", ""), address=rec.get("address", ""),
+                    phone=rec.get("phone", ""), email=rec.get("email", ""),
+                    custom_fields=rec.get("custom_fields", {}), conn=conn
+                )
+                edited_cnt += 1
+
+            elif act == "DELETE":
+                if not can_delete:
+                    skipped_perm += 1
+                    continue
+                prev = ClientRepository.get_by_code(rec["code"], include_inactive=True, conn=conn)
+                if prev:
+                    previous_rows.append(prev)
+                ClientRepository.deactivate_client(rec["code"], conn=conn)
+                deleted_cnt += 1
+
+        if added_cnt + edited_cnt + deleted_cnt > 0:
+            batch_id = ImportBatchRepository.create_batch(
+                batch_type="CLIENTS", filename=filename, username=username,
+                added_count=added_cnt, edited_count=edited_cnt, deleted_count=deleted_cnt,
+                undo_payload={"added_ids": added_ids, "previous_rows": previous_rows},
+                conn=conn
+            )
+
+    if batch_id:
         AuditRepository.append_log(
             username=username, action="CLIENT_SMART_SYNC", target=filename,
             details=f"Batch #{batch_id}: +{added_cnt} added, ~{edited_cnt} edited, -{deleted_cnt} deactivated"
@@ -401,15 +419,17 @@ def apply_client_master_diff(changes: List[Dict[str, Any]], selected_ids: Option
     }
 
 
-def import_client_master_file(file_path: str, username: str = "staff", sync_banks: bool = False) -> Dict[str, Any]:
-    """1-step convenience wrapper (used by direct scripts/tests)."""
+def import_client_master_file(file_path: str, username: str = "staff", sync_banks: bool = False,
+                              can_add: bool = False, can_edit: bool = False,
+                              can_delete: bool = False, can_manage_cols: bool = False) -> Dict[str, Any]:
+    """1-step convenience wrapper respecting explicit caller permission flags."""
     prev = preview_client_master_diff(file_path, detect_missing_deletes=False)
     if not prev.get("success"):
         return prev
     res = apply_client_master_diff(
         prev["changes"], None, prev["summary"].get("new_custom_columns", []),
         os.path.basename(file_path), username,
-        can_add=True, can_edit=True, can_delete=True, can_manage_cols=True
+        can_add=can_add, can_edit=can_edit, can_delete=can_delete, can_manage_cols=can_manage_cols
     )
     banks_synced = 0
     if sync_banks and os.path.exists(file_path):
@@ -467,6 +487,7 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
     changes = []
     unchanged_count = 0
     warnings = []
+    row_errors = []
     seen_refs_in_upload = set()
     cid_seq = 1
 
@@ -595,19 +616,27 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
 
             raw_date = ws.cell(row=r, column=col_date).value if col_date else None
             tx_date = _parse_excel_date(raw_date)
-            if not raw_date and col_mo and col_yr:
+            if tx_date is None and raw_date is None and col_mo and col_yr:
                 mo_raw = _clean_str(ws.cell(row=r, column=col_mo).value)
                 yr_raw = _clean_str(ws.cell(row=r, column=col_yr).value)
                 MONTH_MAP = {"JAN":1,"FEB":2,"MAR":3,"APR":4,"MAY":5,"JUN":6,"JUL":7,"AUG":8,"SEP":9,"OCT":10,"NOV":11,"DEC":12}
-                try:
-                    mo = MONTH_MAP.get(mo_raw[:3].upper(), 1) if mo_raw else 1
-                    yr = int(yr_raw) if yr_raw else datetime.date.today().year
-                    tx_date = datetime.date(yr, mo, 1).strftime("%Y-%m-%d")
-                except Exception:
-                    pass
+                if mo_raw and yr_raw and mo_raw[:3].upper() in MONTH_MAP and yr_raw.isdigit():
+                    tx_date = datetime.date(int(yr_raw), MONTH_MAP[mo_raw[:3].upper()], 1).strftime("%Y-%m-%d")
 
-            dr_val = _parse_float(ws.cell(row=r, column=col_dr).value) if col_dr else 0.0
-            cr_val = _parse_float(ws.cell(row=r, column=col_cr).value) if col_cr else 0.0
+            if not tx_date:
+                err_msg = f"Row {r} ({ref_val or comp_name}): Missing or invalid date '{raw_date}'."
+                row_errors.append(err_msg)
+                warnings.append(err_msg)
+                continue
+
+            try:
+                dr_val = _parse_float(ws.cell(row=r, column=col_dr).value) if col_dr else 0.0
+                cr_val = _parse_float(ws.cell(row=r, column=col_cr).value) if col_cr else 0.0
+            except ValueError as amt_err:
+                err_msg = f"Row {r} ({ref_val or comp_name}): {amt_err}"
+                row_errors.append(err_msg)
+                warnings.append(err_msg)
+                continue
 
             tx_type = sheet_tx_type
             if tx_type == "AUTO":
@@ -622,11 +651,23 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
                     tx_type = "Invoice"
 
             if dr_val == 0.0 and cr_val == 0.0 and col_amt:
-                amt = _parse_float(ws.cell(row=r, column=col_amt).value)
+                try:
+                    amt = _parse_float(ws.cell(row=r, column=col_amt).value)
+                except ValueError as amt_err:
+                    err_msg = f"Row {r} ({ref_val or comp_name}): {amt_err}"
+                    row_errors.append(err_msg)
+                    warnings.append(err_msg)
+                    continue
                 if tx_type == "Invoice":
                     dr_val = amt
                 else:
                     cr_val = amt
+
+            if dr_val > 0.0 and cr_val > 0.0:
+                err_msg = f"Row {r} ({ref_val or comp_name}): Cannot have both Debit and Credit > 0."
+                row_errors.append(err_msg)
+                warnings.append(err_msg)
+                continue
 
             if dr_val == 0.0 and cr_val == 0.0:
                 continue
@@ -743,104 +784,133 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
         "edited": sum(1 for c in changes if c["action"] == "EDIT"),
         "deleted": sum(1 for c in changes if c["action"] == "DELETE"),
         "unchanged": unchanged_count,
-        "warnings": warnings[:12],
+        "errors": row_errors,
+        "warnings": warnings[:20],
     }
-    return {"success": True, "type": "BILLING", "summary": summary, "changes": changes}
+    return {"success": True, "type": "BILLING", "summary": summary, "changes": changes, "errors": row_errors}
 
 
 def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Optional[List[str]],
                              filename: str, username: str,
-                             can_add: bool = True, can_edit_own: bool = False,
+                             can_add: bool = False, can_edit_own: bool = False,
                              can_edit_any: bool = False, can_delete: bool = False,
-                             allowed_services: Optional[List[str]] = None) -> Dict[str, Any]:
+                             allowed_services: Optional[List[str]] = None,
+                             can_add_client: bool = False) -> Dict[str, Any]:
     sel_set = set(selected_ids) if selected_ids is not None else {c["change_id"] for c in changes}
 
     added_ids = []
     previous_rows = []
     added_cnt = edited_cnt = deleted_cnt = skipped_perm = 0
-
-    for chg in changes:
-        if chg["change_id"] not in sel_set:
-            continue
-        act = chg["action"]
-        rec = chg["record"]
-        svc = (rec.get("service_code") or "AR").upper()
-
-        if allowed_services is not None and "ALL" not in allowed_services and svc not in allowed_services:
-            skipped_perm += 1
-            continue
-
-        if act == "ADD":
-            if not can_add:
-                skipped_perm += 1
-                continue
-            c_code = rec.get("client_code") or ""
-            client = ClientRepository.get_by_code(c_code) if c_code else None
-            if not client and rec.get("company_name"):
-                client = ClientRepository.get_by_name(rec["company_name"])
-            if not client:
-                cres = ClientRepository.save_or_update(code=c_code, name=rec["company_name"])
-                c_code = cres["code"]
-            else:
-                c_code = client["client_code"]
-
-            tid = TransactionRepository.add_transaction(
-                client_code=c_code, tx_date=rec["tx_date"], firm_code=rec["firm_code"],
-                service_code=svc, tx_type=rec["tx_type"], ref_no=rec["ref_no"],
-                particular=rec.get("particular", ""), dr=rec["dr"], cr=rec["cr"],
-                bank_account=rec.get("bank_account", ""), remark=rec.get("remark", ""),
-                source_file=filename, source_sheet=rec.get("source_sheet", ""),
-                source_row=rec.get("source_row", 0), created_by=username
-            )
-            added_ids.append(tid)
-            added_cnt += 1
-
-        elif act == "EDIT":
-            prev = TransactionRepository.get_by_ref(rec["ref_no"])
-            if not prev:
-                continue
-            is_own = (prev.get("created_by") or "").lower() == username.lower()
-            if not (can_edit_any or (can_edit_own and is_own)):
-                skipped_perm += 1
-                continue
-
-            previous_rows.append(prev)
-            c_code = rec.get("client_code") or prev["client_code"]
-            client = ClientRepository.get_by_code(c_code) or ClientRepository.get_by_name(rec.get("company_name", ""))
-            if not client:
-                cres = ClientRepository.save_or_update(code=c_code, name=rec["company_name"])
-                c_code = cres["code"]
-            else:
-                c_code = client["client_code"]
-
-            TransactionRepository.add_transaction(
-                client_code=c_code, tx_date=rec["tx_date"], firm_code=rec["firm_code"],
-                service_code=svc, tx_type=rec["tx_type"], ref_no=rec["ref_no"],
-                particular=rec.get("particular", ""), dr=rec["dr"], cr=rec["cr"],
-                bank_account=rec.get("bank_account", ""), remark=rec.get("remark", ""),
-                source_file=filename, source_sheet=rec.get("source_sheet", ""),
-                source_row=rec.get("source_row", 0), created_by=username,
-                allow_overwrite=True
-            )
-            edited_cnt += 1
-
-        elif act == "DELETE":
-            if not can_delete:
-                skipped_perm += 1
-                continue
-            prev = TransactionRepository.get_by_id(rec["id"])
-            if prev:
-                previous_rows.append(prev)
-                TransactionRepository.void_or_delete_transaction(prev["id"], username, reason=f"Excel Sync ({filename})")
-                deleted_cnt += 1
-
+    errors: List[str] = []
     batch_id = 0
-    if added_cnt + edited_cnt + deleted_cnt > 0:
-        batch_id = ImportBatchRepository.create_batch(
-            batch_type="BILLING", filename=filename, username=username,
-            added_count=added_cnt, edited_count=edited_cnt, deleted_count=deleted_cnt,
-            undo_payload={"added_ids": added_ids, "previous_rows": previous_rows}
-        )
+
+    # Single ACID SQLite transaction: any failure rolls back the entire batch with zero partial commits
+    with get_db() as conn:
+        for chg in changes:
+            if chg["change_id"] not in sel_set:
+                continue
+            act = chg["action"]
+            rec = chg["record"]
+            svc = (rec.get("service_code") or "AR").upper()
+
+            if allowed_services is not None and "ALL" not in allowed_services and svc not in allowed_services:
+                skipped_perm += 1
+                continue
+
+            if act == "ADD":
+                if not can_add:
+                    skipped_perm += 1
+                    continue
+                # Strict date & non-negative amount guard even if called directly
+                parse_date(rec.get("tx_date"))
+                if float(rec.get("dr") or 0) < 0 or float(rec.get("cr") or 0) < 0:
+                    raise ValueError(f"Negative amount rejected for ref '{rec.get('ref_no')}'.")
+
+                c_code = rec.get("client_code") or ""
+                client = ClientRepository.get_by_code(c_code, conn=conn) if c_code else None
+                if not client and rec.get("company_name"):
+                    client = ClientRepository.get_by_name(rec["company_name"], conn=conn)
+                if not client:
+                    if not can_add_client:
+                        skipped_perm += 1
+                        errors.append(f"Ref '{rec.get('ref_no')}': Cannot auto-create missing client '{rec.get('company_name')}' (clients_add permission required).")
+                        continue
+                    cres = ClientRepository.save_or_update(code=c_code, name=rec["company_name"], conn=conn)
+                    c_code = cres["code"]
+                else:
+                    c_code = client["client_code"]
+
+                tid = TransactionRepository.add_transaction(
+                    client_code=c_code, tx_date=rec["tx_date"], firm_code=rec["firm_code"],
+                    service_code=svc, tx_type=rec["tx_type"], ref_no=rec["ref_no"],
+                    particular=rec.get("particular", ""), dr=rec["dr"], cr=rec["cr"],
+                    bank_account=rec.get("bank_account", ""), remark=rec.get("remark", ""),
+                    source_file=filename, source_sheet=rec.get("source_sheet", ""),
+                    source_row=rec.get("source_row", 0), created_by=username,
+                    conn=conn
+                )
+                added_ids.append(tid)
+                added_cnt += 1
+
+            elif act == "EDIT":
+                prev = TransactionRepository.get_by_ref(rec["ref_no"], conn=conn)
+                if not prev:
+                    continue
+                is_own = (prev.get("created_by") or "").lower() == username.lower()
+                if not (can_edit_any or (can_edit_own and is_own)):
+                    skipped_perm += 1
+                    continue
+
+                parse_date(rec.get("tx_date"))
+                if float(rec.get("dr") or 0) < 0 or float(rec.get("cr") or 0) < 0:
+                    raise ValueError(f"Negative amount rejected for ref '{rec.get('ref_no')}'.")
+
+                c_code = rec.get("client_code") or prev["client_code"]
+                client = (
+                    ClientRepository.get_by_code(c_code, conn=conn)
+                    or ClientRepository.get_by_name(rec.get("company_name", ""), conn=conn)
+                )
+                if not client:
+                    if not can_add_client:
+                        skipped_perm += 1
+                        errors.append(f"Ref '{rec.get('ref_no')}': Cannot auto-create missing client '{rec.get('company_name')}' (clients_add permission required).")
+                        continue
+                    cres = ClientRepository.save_or_update(code=c_code, name=rec["company_name"], conn=conn)
+                    c_code = cres["code"]
+                else:
+                    c_code = client["client_code"]
+
+                previous_rows.append(prev)
+                TransactionRepository.update_transaction(
+                    tx_id=prev["id"], client_code=c_code, tx_date=rec["tx_date"],
+                    firm_code=rec["firm_code"], service_code=svc, tx_type=rec["tx_type"],
+                    ref_no=rec["ref_no"], particular=rec.get("particular", ""),
+                    dr=rec["dr"], cr=rec["cr"], bank_account=rec.get("bank_account", ""),
+                    remark=rec.get("remark", ""), updated_by=username, conn=conn
+                )
+                edited_cnt += 1
+
+            elif act == "DELETE":
+                if not can_delete:
+                    skipped_perm += 1
+                    continue
+                prev = TransactionRepository.get_by_id(rec["id"], conn=conn)
+                if prev:
+                    previous_rows.append(prev)
+                    TransactionRepository.void_or_delete_transaction(
+                        prev["id"], username, reason=f"Excel Sync ({filename})", conn=conn
+                    )
+                    deleted_cnt += 1
+
+        if added_cnt + edited_cnt + deleted_cnt > 0:
+            batch_id = ImportBatchRepository.create_batch(
+                batch_type="BILLING", filename=filename, username=username,
+                added_count=added_cnt, edited_count=edited_cnt, deleted_count=deleted_cnt,
+                undo_payload={"added_ids": added_ids, "previous_rows": previous_rows},
+                conn=conn
+            )
+
+    if batch_id:
         AuditRepository.append_log(
             username=username, action="BILLING_SMART_SYNC", target=filename,
             details=f"Batch #{batch_id}: +{added_cnt} added, ~{edited_cnt} edited, -{deleted_cnt} voided"
@@ -854,19 +924,30 @@ def apply_billing_sheet_diff(changes: List[Dict[str, Any]], selected_ids: Option
         "edited_count": edited_cnt,
         "deleted_count": deleted_cnt,
         "skipped_count": skipped_perm,
-        "errors": [],
+        "errors": errors,
     }
 
 
 def import_department_billing_file(file_path: str, firm_code: str, service_code: str,
                                    username: str = "staff",
-                                   allowed_services: Optional[List[str]] = None) -> Dict[str, Any]:
-    """1-step convenience wrapper."""
+                                   allowed_services: Optional[List[str]] = None,
+                                   can_add: bool = False, can_edit_own: bool = False,
+                                   can_edit_any: bool = False, can_delete: bool = False,
+                                   can_add_client: bool = False) -> Dict[str, Any]:
+    """1-step convenience wrapper respecting explicit caller permissions and rejecting invalid rows atomically."""
     prev = preview_billing_sheet_diff(file_path, firm_code, service_code, allowed_services, detect_missing_deletes=False)
     if not prev.get("success"):
         return prev
+    if prev.get("errors"):
+        return {
+            "success": False,
+            "error": f"Import aborted due to {len(prev['errors'])} invalid row(s): {prev['errors'][0]}",
+            "errors": prev["errors"],
+            "imported_count": 0,
+        }
     return apply_billing_sheet_diff(
         prev["changes"], None, os.path.basename(file_path), username,
-        can_add=True, can_edit_own=True, can_edit_any=True, can_delete=True,
-        allowed_services=allowed_services
+        can_add=can_add, can_edit_own=can_edit_own, can_edit_any=can_edit_any,
+        can_delete=can_delete, allowed_services=allowed_services,
+        can_add_client=can_add_client
     )

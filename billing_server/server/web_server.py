@@ -11,12 +11,14 @@ import os
 import re
 import sys
 import json
+import time
 import secrets
+import threading
 import urllib.parse
 import http.server
 import socketserver
 import datetime
-from typing import Dict, Any, Tuple, Optional
+from typing import Dict, Any, Tuple, Optional, List
 
 from config.app_config import (
     BASE_DIR, DOCS_DIR, BACKUP_DIR, SERVER_HOST, SERVER_PORT, get_lan_ip,
@@ -57,18 +59,124 @@ from excel_bridge.template_maker import (
 )
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+MAX_POST_BYTES = 25 * 1024 * 1024  # 25 MB upload / request body cap
+PENDING_DIFF_TTL_SECONDS = 1800    # 30 minutes
+DECRYPTED_VAULT_TTL_SECONDS = 600  # 10 minutes
+LOGIN_MAX_FAILS = 5
+LOGIN_LOCKOUT_SECONDS = 300        # 5 minutes
 
-# Staged diff previews in memory (keyed by random token, auto-pruned)
+# Thread-safe staged diff previews (bound to owner_username + 30-min expiry)
 _PENDING_DIFFS: Dict[str, Dict[str, Any]] = {}
+_PENDING_DIFFS_LOCK = threading.Lock()
+
+# Thread-safe in-memory decrypted vault ZIPs (one-time download, never written plaintext to BACKUP_DIR)
+_DECRYPTED_VAULTS: Dict[str, Dict[str, Any]] = {}
+_DECRYPTED_VAULTS_LOCK = threading.Lock()
+
+# Thread-safe in-memory login rate limiter keyed by (client_ip, identifier)
+_LOGIN_ATTEMPTS: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_LOGIN_LOCK = threading.Lock()
 
 
-def _store_pending_diff(payload: Dict[str, Any]) -> str:
-    if len(_PENDING_DIFFS) > 50:
-        oldest_key = next(iter(_PENDING_DIFFS.keys()))
-        _PENDING_DIFFS.pop(oldest_key, None)
-    token = secrets.token_hex(16)
-    _PENDING_DIFFS[token] = payload
-    return token
+def _store_pending_diff(owner_username: str, payload: Dict[str, Any]) -> str:
+    now = time.time()
+    with _PENDING_DIFFS_LOCK:
+        # Prune expired entries first
+        expired = [k for k, v in _PENDING_DIFFS.items() if v.get("expires_at", 0) <= now]
+        for k in expired:
+            _PENDING_DIFFS.pop(k, None)
+        if len(_PENDING_DIFFS) >= 50:
+            oldest_key = next(iter(_PENDING_DIFFS.keys()))
+            _PENDING_DIFFS.pop(oldest_key, None)
+        token = secrets.token_hex(16)
+        _PENDING_DIFFS[token] = {
+            **payload,
+            "owner_username": owner_username.strip().lower(),
+            "expires_at": now + PENDING_DIFF_TTL_SECONDS,
+        }
+        return token
+
+
+def _pop_pending_diff(token: str, owner_username: str) -> Tuple[Optional[Dict[str, Any]], int, str]:
+    now = time.time()
+    owner_clean = owner_username.strip().lower()
+    with _PENDING_DIFFS_LOCK:
+        entry = _PENDING_DIFFS.get(token)
+        if not entry:
+            return None, 400, "Preview expired or already applied. Please upload file again."
+        if entry.get("expires_at", 0) <= now:
+            _PENDING_DIFFS.pop(token, None)
+            return None, 400, "Preview expired (30-minute limit). Please upload file again."
+        if entry.get("owner_username") != owner_clean:
+            return None, 403, "Permission Denied: Preview token belongs to another user."
+        _PENDING_DIFFS.pop(token, None)
+        return entry, 200, ""
+
+
+def _store_decrypted_vault(owner_username: str, zip_bytes: bytes) -> str:
+    now = time.time()
+    fname = f"Decrypted_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(4)}.zip"
+    with _DECRYPTED_VAULTS_LOCK:
+        expired = [k for k, v in _DECRYPTED_VAULTS.items() if v.get("expires_at", 0) <= now]
+        for k in expired:
+            _DECRYPTED_VAULTS.pop(k, None)
+        _DECRYPTED_VAULTS[fname] = {
+            "bytes": zip_bytes,
+            "owner_username": owner_username.strip().lower(),
+            "expires_at": now + DECRYPTED_VAULT_TTL_SECONDS,
+        }
+    return fname
+
+
+def _pop_decrypted_vault(fname: str, owner_username: str) -> Optional[bytes]:
+    now = time.time()
+    owner_clean = owner_username.strip().lower()
+    with _DECRYPTED_VAULTS_LOCK:
+        entry = _DECRYPTED_VAULTS.get(fname)
+        if not entry:
+            return None
+        if entry.get("expires_at", 0) <= now:
+            _DECRYPTED_VAULTS.pop(fname, None)
+            return None
+        if entry.get("owner_username") != owner_clean:
+            return None
+        _DECRYPTED_VAULTS.pop(fname, None)
+        return entry["bytes"]
+
+
+def _check_login_rate_limit(client_ip: str, identifier: str) -> int:
+    key = (client_ip, identifier.strip().lower())
+    now = time.time()
+    with _LOGIN_LOCK:
+        rec = _LOGIN_ATTEMPTS.get(key)
+        if not rec:
+            return 0
+        locked_until = rec.get("locked_until", 0)
+        if locked_until > now:
+            return int(locked_until - now) + 1
+        if locked_until and locked_until <= now:
+            _LOGIN_ATTEMPTS.pop(key, None)
+        return 0
+
+
+def _record_login_failure(client_ip: str, identifier: str) -> int:
+    key = (client_ip, identifier.strip().lower())
+    now = time.time()
+    with _LOGIN_LOCK:
+        rec = _LOGIN_ATTEMPTS.get(key)
+        if not rec or now - rec.get("first_fail", 0) > LOGIN_LOCKOUT_SECONDS:
+            rec = {"count": 0, "first_fail": now, "locked_until": 0}
+        rec["count"] += 1
+        if rec["count"] >= LOGIN_MAX_FAILS:
+            rec["locked_until"] = now + LOGIN_LOCKOUT_SECONDS
+        _LOGIN_ATTEMPTS[key] = rec
+        return rec["count"]
+
+
+def _clear_login_failures(client_ip: str, identifier: str):
+    key = (client_ip, identifier.strip().lower())
+    with _LOGIN_LOCK:
+        _LOGIN_ATTEMPTS.pop(key, None)
 
 
 def _re_search_disposition(key: str, header: str) -> Optional[str]:
@@ -86,7 +194,10 @@ def _parse_multipart(body_bytes: bytes, boundary_bytes: bytes) -> Tuple[Dict[str
         if hdr_sep == -1:
             continue
         hdr_raw = part[:hdr_sep].decode("utf-8", errors="replace")
-        content = part[hdr_sep + 4:].rstrip(b"\r\n")
+        content = part[hdr_sep + 4:]
+        # Strip ONLY the single CRLF delimiter preceding the next multipart boundary (never strip file payload bytes!)
+        if content.endswith(b"\r\n"):
+            content = content[:-2]
         name_match = _re_search_disposition("name", hdr_raw)
         filename_match = _re_search_disposition("filename", hdr_raw)
         if filename_match:
@@ -94,6 +205,15 @@ def _parse_multipart(body_bytes: bytes, boundary_bytes: bytes) -> Tuple[Dict[str
         elif name_match:
             fields[name_match] = content.decode("utf-8", errors="replace").strip()
     return fields, files
+
+
+def _user_scoped_services(user: Dict[str, Any]) -> Optional[List[str]]:
+    if user.get("is_admin"):
+        return None
+    allowed = user.get("allowed_services_list", [])
+    if "ALL" in allowed:
+        return None
+    return allowed
 
 
 class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
@@ -112,9 +232,15 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
     def _get_user(self) -> Optional[Dict[str, Any]]:
         return get_session_user(self._get_cookie("session_token"))
 
+    def _send_security_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "same-origin")
+
     def _send_json(self, data: Any, status: int = 200, cookie: Optional[str] = None):
         body = json.dumps(data).encode("utf-8")
         self.send_response(status)
+        self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -123,21 +249,44 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_file(self, file_path: str, mime_type: str = "application/octet-stream", as_attachment: bool = False):
+    def _send_bytes(self, content: bytes, mime_type: str = "application/octet-stream",
+                    as_attachment: bool = False, download_name: str = "download.bin"):
+        self.send_response(200)
+        self._send_security_headers()
+        self.send_header("Content-Type", mime_type)
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        if as_attachment:
+            safe_fname = os.path.basename(download_name).replace('"', "'")
+            self.send_header("Content-Disposition", f'attachment; filename="{safe_fname}"')
+        self.end_headers()
+        self.wfile.write(content)
+
+    def _send_file(self, file_path: str, mime_type: str = "application/octet-stream",
+                   as_attachment: bool = False, download_name: Optional[str] = None,
+                   delete_after: bool = False):
         if not os.path.exists(file_path):
             self.send_error(404, "File Not Found")
             return
-        size = os.path.getsize(file_path)
-        self.send_response(200)
-        self.send_header("Content-Type", mime_type)
-        self.send_header("Content-Length", str(size))
-        if as_attachment:
-            fname = os.path.basename(file_path)
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-        self.end_headers()
-        with open(file_path, "rb") as f:
-            while chunk := f.read(65536):
-                self.wfile.write(chunk)
+        try:
+            size = os.path.getsize(file_path)
+            self.send_response(200)
+            self._send_security_headers()
+            self.send_header("Content-Type", mime_type)
+            self.send_header("Content-Length", str(size))
+            if as_attachment:
+                fname = os.path.basename(download_name or file_path).replace('"', "'")
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.end_headers()
+            with open(file_path, "rb") as f:
+                while chunk := f.read(65536):
+                    self.wfile.write(chunk)
+        finally:
+            if delete_after:
+                try:
+                    os.remove(file_path)
+                except Exception:
+                    pass
 
     def _render_template(self, template_name: str):
         path = os.path.join(TEMPLATES_DIR, template_name)
@@ -147,6 +296,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         with open(path, "rb") as f:
             content = f.read()
         self.send_response(200)
+        self._send_security_headers()
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
@@ -154,6 +304,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _redirect(self, target: str):
         self.send_response(302)
+        self._send_security_headers()
         self.send_header("Location", target)
         self.end_headers()
 
@@ -195,9 +346,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             self._render_template("login.html")
             return
         if path == "/api/public/login-roster":
+            # Do not enumerate active usernames or admin flags before authentication
             self._send_json({
                 "success": True,
-                "users": UserRepository.get_login_roster(),
                 "brand": SystemSettingsRepository.get_brand_info(),
             })
             return
@@ -366,7 +517,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         elif path == "/api/ref-next":
-            srv = query.get("service", ["AR"])[0]
+            srv = query.get("service", ["AR"])[0].strip().upper()
+            if not user_can_access_service(user, srv):
+                self._send_json({"success": False, "error": f"Permission Denied: no folder access to department '{srv}'."}, status=403); return
             tx_type = query.get("type", ["Invoice"])[0]
             raw_d = query.get("date", [""])[0]
             try:
@@ -383,7 +536,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             firms_raw = query.get("firms", [""])[0]
             firms = [f.strip() for f in firms_raw.split(",") if f.strip()] or None
 
-            client = ClientRepository.get_by_code(code)
+            client = ClientRepository.get_by_code(code, include_inactive=True)
             if not client:
                 self._send_json({"success": False, "error": f"Client code '{code}' not found."})
                 return
@@ -393,7 +546,10 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             except ValueError as e:
                 self._send_json({"success": False, "error": str(e)}, status=400); return
 
-            txs = TransactionRepository.get_transactions_for_client(code, as_at_parsed.strftime("%Y-%m-%d"), firms)
+            allowed_svcs = _user_scoped_services(user)
+            txs = TransactionRepository.get_transactions_for_client(
+                code, as_at_parsed.strftime("%Y-%m-%d"), firms, allowed_services=allowed_svcs
+            )
             fifo = calculate_fifo_aging(txs, as_at_parsed)
             running_bal = 0.0
             display_txs = []
@@ -413,8 +569,12 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             as_at = query.get("date", [ClockGuardian.get_server_date().strftime("%Y-%m-%d")])[0]
             firms = [f.strip() for f in query.get("firms", [""])[0].split(",") if f.strip()] or None
             try:
-                out_path = generate_statement_excel(code, as_at, firms)
-                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True)
+                allowed_svcs = _user_scoped_services(user)
+                out_path = generate_statement_excel(code, as_at, firms, allowed_services=allowed_svcs)
+                clean_name = f"{code.strip().upper()}_Statement_{parse_date(as_at).strftime('%Y%m%d')}.xlsx"
+                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=clean_name, delete_after=True)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -432,7 +592,12 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/reports/download-aged-debtors":
             if not self._require_perm(user, "rep_export"): return
             try:
-                self._send_file(export_boss_aged_debtors_excel(query.get("date", [""])[0]), mime_type=XLSX_MIME, as_attachment=True)
+                date_str = query.get("date", [""])[0]
+                as_at = parse_date(date_str) if date_str else ClockGuardian.get_server_date()
+                out_path = export_boss_aged_debtors_excel(as_at.strftime("%Y-%m-%d"))
+                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"Boss_Aged_Debtors_Report_{as_at.strftime('%Y%m%d')}.xlsx", delete_after=True)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -440,7 +605,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/reports/download-bank-recon":
             if not self._require_perm(user, "rep_export"): return
             try:
-                self._send_file(export_bank_reconciliation_excel(query.get("start", [""])[0], query.get("end", [""])[0]), mime_type=XLSX_MIME, as_attachment=True)
+                out_path = export_bank_reconciliation_excel(query.get("start", [""])[0], query.get("end", [""])[0])
+                srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
+                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"Bank_Reconciliation_Report_{srv_d}.xlsx", delete_after=True)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -448,16 +615,20 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/reports/download-ledger":
             if not self._require_perm(user, "tx_export"): return
             try:
+                svc_q = query.get("service", [""])[0]
                 out_path = export_master_ledger_excel(
                     search=query.get("q", [""])[0],
-                    service_code=query.get("service", [""])[0],
+                    service_code=svc_q,
                     firm_code=query.get("firm", [""])[0],
                     tx_type=query.get("type", [""])[0],
                     start_date=query.get("start", [""])[0],
                     end_date=query.get("end", [""])[0],
-                    allowed_services=user.get("allowed_services_list", ["ALL"])
+                    allowed_services=user.get("allowed_services_list", ["ALL"]),
+                    include_voided=(query.get("voided", ["0"])[0] == "1"),
                 )
-                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True)
+                tag = f"_{svc_q.upper()}" if svc_q else ""
+                srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
+                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"Billing_Ledger{tag}_Export_{srv_d}.xlsx", delete_after=True)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -465,7 +636,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/excel/export-client-master":
             if not self._require_perm(user, "clients_export"): return
             try:
-                self._send_file(export_client_master_excel(), mime_type=XLSX_MIME, as_attachment=True)
+                out_path = export_client_master_excel()
+                srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
+                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=f"CLIENT_MASTER_EXPORT_{srv_d}.xlsx", delete_after=True)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -487,29 +660,45 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
 
         elif path == "/api/excel/templates/client-master":
             if not self._require_perm(user, "tpl_download"): return
-            self._send_file(generate_client_master_template(), mime_type=XLSX_MIME, as_attachment=True)
+            out_path = generate_client_master_template(unique_temp=True)
+            self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name="Template Client Master.xlsx", delete_after=True)
             return
 
         elif path == "/api/excel/templates/department-billing":
             if not self._require_perm(user, "tpl_download"): return
             svc = query.get("service", [None])[0]
-            self._send_file(generate_department_billing_template(svc), mime_type=XLSX_MIME, as_attachment=True)
+            svc_up = (svc or "").strip().upper()
+            if svc_up == "ALL":
+                if not (user.get("is_admin") or "ALL" in user.get("allowed_services_list", [])):
+                    self._send_json({"success": False, "error": "Permission Denied: 'ALL' departments access required."}, status=403); return
+                dl_name = "Template Invoice - All Departments.xlsx"
+            elif svc_up and svc_up != "STANDARD":
+                if not user_can_access_service(user, svc_up):
+                    self._send_json({"success": False, "error": f"Permission Denied: no folder access to department '{svc_up}'."}, status=403); return
+                dl_name = f"Template Invoice - {svc_up}.xlsx"
+            else:
+                dl_name = "Template Invoice.xlsx"
+            out_path = generate_department_billing_template(svc, unique_temp=True)
+            self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=dl_name, delete_after=True)
             return
 
         elif path == "/api/excel/templates/all-zip":
             if not self._require_perm(user, "tpl_download"): return
-            allowed = None if user.get("is_admin") else (user.get("allowed_services_list") or None)
-            self._send_file(generate_all_templates_zip(allowed_services=allowed), mime_type="application/zip", as_attachment=True)
+            allowed = _user_scoped_services(user)
+            out_path = generate_all_templates_zip(allowed_services=allowed, unique_temp=True)
+            self._send_file(out_path, mime_type="application/zip", as_attachment=True, download_name="Template Invoice Pack.zip", delete_after=True)
             return
 
         elif path == "/api/excel/samples/client-master":
             if not self._require_perm(user, "tpl_download"): return
-            self._send_file(generate_sample_training_client_master(), mime_type=XLSX_MIME, as_attachment=True)
+            out_path = generate_sample_training_client_master(unique_temp=True)
+            self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name="Sample Client Master.xlsx", delete_after=True)
             return
 
         elif path == "/api/excel/samples/billing":
             if not self._require_perm(user, "tpl_download"): return
-            self._send_file(generate_sample_training_billing_sheet(), mime_type=XLSX_MIME, as_attachment=True)
+            out_path = generate_sample_training_billing_sheet(unique_temp=True)
+            self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name="Sample Template Invoice.xlsx", delete_after=True)
             return
 
         elif path == "/api/docs/download":
@@ -543,8 +732,10 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             if not self._require_admin(user): return
             try:
                 out_path = export_full_readable_databook_excel()
-                AuditRepository.append_log(user["username"], "FULL_DATABOOK_EXPORTED", os.path.basename(out_path))
-                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True)
+                srv_d = ClockGuardian.get_server_date().strftime("%Y%m%d")
+                dl_name = f"FULL_READABLE_MASTER_DATABOOK_{srv_d}.xlsx"
+                AuditRepository.append_log(user["username"], "FULL_DATABOOK_EXPORTED", dl_name)
+                self._send_file(out_path, mime_type=XLSX_MIME, as_attachment=True, download_name=dl_name, delete_after=True)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -569,6 +760,12 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             fname = os.path.basename(query.get("file", [""])[0])
             if not (fname.endswith(".zip") or fname.endswith(".ebak")):
                 self.send_error(400, "Invalid backup filename"); return
+            if fname.startswith("Decrypted_"):
+                mem_zip = _pop_decrypted_vault(fname, user["username"])
+                if mem_zip is None:
+                    self.send_error(404, "Unlocked vault expired or already downloaded."); return
+                self._send_bytes(mem_zip, mime_type="application/zip", as_attachment=True, download_name=fname)
+                return
             self._send_file(os.path.join(BACKUP_DIR, fname), mime_type="application/octet-stream", as_attachment=True)
             return
 
@@ -585,20 +782,48 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         content_type = self.headers.get("Content-Type", "")
-        content_length = int(self.headers.get("Content-Length", 0))
+        try:
+            content_length = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            self._send_json({"success": False, "error": "Invalid Content-Length header."}, status=400)
+            return
+        if content_length < 0 or content_length > MAX_POST_BYTES:
+            self._send_json(
+                {"success": False, "error": "Payload Too Large: maximum allowed upload/request size is 25 MB."},
+                status=413
+            )
+            return
         body = self.rfile.read(content_length)
 
         if path == "/api/login":
             try:
                 data = json.loads(body.decode("utf-8"))
-                user = verify_credentials(data.get("username", ""), data.get("password", ""))
+                ident = str(data.get("username", "")).strip()
+                client_ip = self.client_address[0] if self.client_address else "unknown"
+                wait_sec = _check_login_rate_limit(client_ip, ident)
+                if wait_sec > 0:
+                    self._send_json(
+                        {"success": False, "error": f"Too many failed login attempts. Try again in {wait_sec} seconds."},
+                        status=429
+                    )
+                    return
+
+                user = verify_credentials(ident, data.get("password", ""))
                 if user:
+                    _clear_login_failures(client_ip, ident)
                     token = create_session(user["username"])
                     cookie = f"session_token={token}; Path=/; HttpOnly; SameSite=Lax"
                     AuditRepository.append_log(user["username"], "LOGIN_SUCCESS", "LAN_WEB")
                     self._send_json({"success": True, "user": user}, cookie=cookie)
                 else:
-                    self._send_json({"success": False, "error": "Invalid Username/Staff ID or Security PIN."}, status=401)
+                    fails = _record_login_failure(client_ip, ident)
+                    if fails >= LOGIN_MAX_FAILS:
+                        self._send_json(
+                            {"success": False, "error": "Too many failed login attempts. Account login locked for 5 minutes."},
+                            status=429
+                        )
+                    else:
+                        self._send_json({"success": False, "error": "Invalid Username/Staff ID or Security PIN."}, status=401)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=400)
             return
@@ -765,12 +990,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not existing:
                     self._send_json({"success": False, "error": "Transaction not found."}, status=404); return
 
-                can_del = has_permission(user, "tx_delete", existing["service_code"])
-                can_own = (
-                    has_permission(user, "tx_edit_own", existing["service_code"])
-                    and (existing.get("created_by") or "").lower() == user["username"].lower()
-                )
-                if not (can_del or can_own):
+                if not has_permission(user, "tx_delete", existing["service_code"]):
                     self._send_json({"success": False, "error": "Permission Denied: 'Delete / Void' permission required."}, status=403); return
 
                 force_hard = bool(data.get("hard_delete")) and bool(user.get("is_admin"))
@@ -801,9 +1021,11 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             if not self._require_perm(user, "clients_import"): return
             try:
                 data = json.loads(body.decode("utf-8"))
-                staged = _PENDING_DIFFS.pop(data.get("preview_id", ""), None)
-                if not staged or staged.get("type") != "CLIENTS":
-                    self._send_json({"success": False, "error": "Preview expired or already applied. Please upload file again."}, status=400); return
+                staged, err_st, err_msg = _pop_pending_diff(data.get("preview_id", ""), user["username"])
+                if not staged:
+                    self._send_json({"success": False, "error": err_msg}, status=err_st); return
+                if staged.get("type") != "CLIENTS":
+                    self._send_json({"success": False, "error": "Invalid preview token type."}, status=400); return
 
                 res = apply_client_master_diff(
                     changes=staged["changes"],
@@ -825,11 +1047,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             if not self._require_perm(user, "tx_import"): return
             try:
                 data = json.loads(body.decode("utf-8"))
-                staged = _PENDING_DIFFS.pop(data.get("preview_id", ""), None)
-                if not staged or staged.get("type") != "BILLING":
-                    self._send_json({"success": False, "error": "Preview expired or already applied. Please upload file again."}, status=400); return
+                staged, err_st, err_msg = _pop_pending_diff(data.get("preview_id", ""), user["username"])
+                if not staged:
+                    self._send_json({"success": False, "error": err_msg}, status=err_st); return
+                if staged.get("type") != "BILLING":
+                    self._send_json({"success": False, "error": "Invalid preview token type."}, status=400); return
 
-                allowed = None if user.get("is_admin") else user.get("allowed_services_list", [])
+                allowed = _user_scoped_services(user)
                 res = apply_billing_sheet_diff(
                     changes=staged["changes"],
                     selected_ids=data.get("selected_ids"),
@@ -840,6 +1064,7 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                     can_edit_any=has_permission(user, "tx_edit_any"),
                     can_delete=has_permission(user, "tx_delete"),
                     allowed_services=allowed,
+                    can_add_client=has_permission(user, "clients_add"),
                 )
                 self._send_json(res)
             except Exception as e:
@@ -865,9 +1090,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 if not client_codes:
                     self._send_json({"success": False, "error": "No clients selected."}, status=400); return
                 as_at = data.get("as_at_date", ClockGuardian.get_server_date().strftime("%Y-%m-%d"))
-                zip_path = generate_batch_statements_zip(client_codes, as_at, data.get("firms"))
+                allowed_svcs = _user_scoped_services(user)
+                zip_path = generate_batch_statements_zip(client_codes, as_at, data.get("firms"), allowed_services=allowed_svcs)
                 AuditRepository.append_log(user["username"], "BATCH_STATEMENTS_GENERATED", f"{len(client_codes)} clients")
-                self._send_file(zip_path, mime_type="application/zip", as_attachment=True)
+                dl_name = f"Statements_Batch_{parse_date(as_at).strftime('%Y%m%d')}.zip"
+                self._send_file(zip_path, mime_type="application/zip", as_attachment=True, download_name=dl_name, delete_after=True)
+            except ValueError as e:
+                self._send_json({"success": False, "error": str(e)}, status=400)
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=500)
             return
@@ -1016,9 +1245,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 data = json.loads(body.decode("utf-8"))
                 cfg = save_server_config(port=data.get("port"), custom_data_dir=data.get("custom_data_dir"))
                 AuditRepository.append_log(user["username"], "SERVER_CONFIG_SAVED", cfg.get("custom_data_dir") or "DEFAULT_DATA_DIR")
+                base_msg = "Server folder & port saved to server_config.json. Restart server to apply new path/port."
+                if cfg.get("warning"):
+                    base_msg = f"{base_msg}\n\nWARNING: {cfg['warning']}"
                 self._send_json({
                     "success": True, "config": cfg,
-                    "message": "Server folder & port saved to server_config.json. Restart server to apply new path/port."
+                    "warning": cfg.get("warning", ""),
+                    "message": base_msg
                 })
             except Exception as e:
                 self._send_json({"success": False, "error": str(e)}, status=400)
@@ -1049,7 +1282,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/settings/restore-defaults":
             if not self._require_admin(user): return
             try:
-                create_system_backup(username=f"{user['username']}_PRE_RESTORE")
+                bk = create_system_backup(username=f"{user['username']}_PRE_RESTORE")
+                if not bk.get("success"):
+                    self._send_json({"success": False, "error": f"Pre-restore safety backup failed ({bk.get('error', 'unknown')}). Operation aborted."}, status=500); return
                 res = PresetRepository.restore_factory_defaults()
                 AuditRepository.append_log(user["username"], "FACTORY_SETTINGS_RESTORED")
                 self._send_json({"success": True, "message": "Settings restored to factory defaults (backup created; client & transaction data preserved).", **res})
@@ -1062,7 +1297,9 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
             try:
                 data = json.loads(body.decode("utf-8"))
                 action = data.get("action", "")
-                create_system_backup(username=f"{user['username']}_PRE_{action.upper()}")
+                bk = create_system_backup(username=f"{user['username']}_PRE_{action.upper()}")
+                if not bk.get("success"):
+                    self._send_json({"success": False, "error": f"Safety backup failed ({bk.get('error', 'unknown')}). Operation aborted."}, status=500); return
                 res = PresetRepository.manage_sample_data(action, user["username"])
                 AuditRepository.append_log(user["username"], f"DATA_{action.upper()}")
                 self._send_json({"success": True, **res})
@@ -1102,14 +1339,21 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 if "file" not in files:
                     self._send_json({"success": False, "error": "No file uploaded."}, status=400); return
                 fname, fbytes = files["file"]
-                saved_path = os.path.join(UPLOADS_DIR, f"preview_cm_{datetime.datetime.now().strftime('%Y%m%d%H%M%S_%f')}.xlsx")
-                with open(saved_path, "wb") as f:
-                    f.write(fbytes)
-                detect_del = fields.get("detect_missing") == "1" and has_permission(user, "clients_delete")
-                prev = preview_client_master_diff(saved_path, detect_missing_deletes=detect_del)
+                saved_path = os.path.join(UPLOADS_DIR, f"preview_cm_{datetime.datetime.now().strftime('%Y%m%d%H%M%S_%f')}_{secrets.token_hex(4)}.xlsx")
+                try:
+                    with open(saved_path, "wb") as f:
+                        f.write(fbytes)
+                    detect_del = fields.get("detect_missing") == "1" and has_permission(user, "clients_delete")
+                    prev = preview_client_master_diff(saved_path, detect_missing_deletes=detect_del)
+                finally:
+                    try:
+                        if os.path.exists(saved_path):
+                            os.remove(saved_path)
+                    except Exception:
+                        pass
                 if not prev.get("success"):
                     self._send_json(prev, status=400); return
-                token = _store_pending_diff({
+                token = _store_pending_diff(user["username"], {
                     "type": "CLIENTS",
                     "filename": fname,
                     "changes": prev["changes"],
@@ -1134,15 +1378,22 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 fname, fbytes = files["file"]
                 firm = fields.get("firm_code", "CO1")
                 service = fields.get("service_code", "AR")
-                saved_path = os.path.join(UPLOADS_DIR, f"preview_bill_{datetime.datetime.now().strftime('%Y%m%d%H%M%S_%f')}.xlsx")
-                with open(saved_path, "wb") as f:
-                    f.write(fbytes)
-                allowed = None if user.get("is_admin") else user.get("allowed_services_list", [])
-                detect_del = fields.get("detect_missing") == "1" and has_permission(user, "tx_delete")
-                prev = preview_billing_sheet_diff(saved_path, firm, service, allowed, detect_missing_deletes=detect_del)
+                saved_path = os.path.join(UPLOADS_DIR, f"preview_bill_{datetime.datetime.now().strftime('%Y%m%d%H%M%S_%f')}_{secrets.token_hex(4)}.xlsx")
+                try:
+                    with open(saved_path, "wb") as f:
+                        f.write(fbytes)
+                    allowed = _user_scoped_services(user)
+                    detect_del = fields.get("detect_missing") == "1" and has_permission(user, "tx_delete")
+                    prev = preview_billing_sheet_diff(saved_path, firm, service, allowed, detect_missing_deletes=detect_del)
+                finally:
+                    try:
+                        if os.path.exists(saved_path):
+                            os.remove(saved_path)
+                    except Exception:
+                        pass
                 if not prev.get("success"):
                     self._send_json(prev, status=400); return
-                token = _store_pending_diff({
+                token = _store_pending_diff(user["username"], {
                     "type": "BILLING",
                     "filename": fname,
                     "changes": prev["changes"],
@@ -1164,11 +1415,27 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 if "file" not in files:
                     self._send_json({"success": False, "error": "No file uploaded."}, status=400); return
                 fname, fbytes = files["file"]
-                saved_path = os.path.join(UPLOADS_DIR, f"cm_upload_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}.xlsx")
-                with open(saved_path, "wb") as f:
-                    f.write(fbytes)
-                sync_b = bool(user.get("is_admin")) and fields.get("sync_banks") == "1"
-                self._send_json(import_client_master_file(saved_path, username=user["username"], sync_banks=sync_b))
+                saved_path = os.path.join(UPLOADS_DIR, f"cm_upload_{datetime.datetime.now().strftime('%Y%m%d%H%M%S_%f')}_{secrets.token_hex(4)}.xlsx")
+                try:
+                    with open(saved_path, "wb") as f:
+                        f.write(fbytes)
+                    sync_b = bool(user.get("is_admin")) and fields.get("sync_banks") == "1"
+                    res = import_client_master_file(
+                        saved_path, username=user["username"], sync_banks=sync_b,
+                        can_add=has_permission(user, "clients_add"),
+                        can_edit=has_permission(user, "clients_edit"),
+                        can_delete=has_permission(user, "clients_delete"),
+                        can_manage_cols=has_permission(user, "clients_columns"),
+                    )
+                    self._send_json(res, status=200 if res.get("success") else 400)
+                except Exception as e:
+                    self._send_json({"success": False, "error": str(e)}, status=400)
+                finally:
+                    try:
+                        if os.path.exists(saved_path):
+                            os.remove(saved_path)
+                    except Exception:
+                        pass
                 return
 
             elif path == "/api/excel/upload-billing-sheet":
@@ -1178,11 +1445,28 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 fname, fbytes = files["file"]
                 firm = fields.get("firm_code", "CO1")
                 service = fields.get("service_code", "AR")
-                saved_path = os.path.join(UPLOADS_DIR, f"{firm}_{service}_upload_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}.xlsx")
-                with open(saved_path, "wb") as f:
-                    f.write(fbytes)
-                allowed = None if user.get("is_admin") else user.get("allowed_services_list", [])
-                self._send_json(import_department_billing_file(saved_path, firm, service, user["username"], allowed))
+                saved_path = os.path.join(UPLOADS_DIR, f"{firm}_{service}_upload_{datetime.datetime.now().strftime('%Y%m%d%H%M%S_%f')}_{secrets.token_hex(4)}.xlsx")
+                try:
+                    with open(saved_path, "wb") as f:
+                        f.write(fbytes)
+                    allowed = _user_scoped_services(user)
+                    res = import_department_billing_file(
+                        saved_path, firm, service, user["username"], allowed,
+                        can_add=has_permission(user, "tx_add"),
+                        can_edit_own=has_permission(user, "tx_edit_own"),
+                        can_edit_any=has_permission(user, "tx_edit_any"),
+                        can_delete=has_permission(user, "tx_delete"),
+                        can_add_client=has_permission(user, "clients_add"),
+                    )
+                    self._send_json(res, status=200 if res.get("success") else 400)
+                except Exception as e:
+                    self._send_json({"success": False, "error": str(e)}, status=400)
+                finally:
+                    try:
+                        if os.path.exists(saved_path):
+                            os.remove(saved_path)
+                    except Exception:
+                        pass
                 return
 
             elif path == "/api/settings/decrypt-vault":
@@ -1193,15 +1477,13 @@ class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
                 passphrase = fields.get("passphrase", "")
                 try:
                     zip_bytes = decrypt_vault_bytes(fbytes, passphrase)
-                    out_zip = os.path.join(BACKUP_DIR, f"Decrypted_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.zip")
-                    with open(out_zip, "wb") as f:
-                        f.write(zip_bytes)
+                    mem_fname = _store_decrypted_vault(user["username"], zip_bytes)
                     AuditRepository.append_log(user["username"], "ENCRYPTED_VAULT_DECRYPTED", fname)
                     self._send_json({
                         "success": True,
-                        "decrypted_filename": os.path.basename(out_zip),
+                        "decrypted_filename": mem_fname,
                         "size_kb": round(len(zip_bytes) / 1024, 1),
-                        "message": "Passphrase verified & HMAC authentic! Unlocked standard SQLite ZIP archive saved in Backups."
+                        "message": "Passphrase verified & authentic! Click Download Unlocked ZIP (one-time download; no plaintext copy kept on disk)."
                     })
                 except Exception as e:
                     self._send_json({"success": False, "error": str(e)}, status=400)

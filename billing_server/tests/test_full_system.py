@@ -286,15 +286,19 @@ def run_all_tests():
         code, v_res = admin.request_json("/api/settings/encrypted-backup", "POST", {"passphrase": "MyOfficeSecret2026"})
         assert code == 200 and v_res["filename"].endswith(".ebak")
         st, ebak_bytes, _, _ = admin.request_bytes(f"/api/settings/backups/download?file={v_res['filename']}")
-        assert st == 200 and ebak_bytes.startswith(b"BDESK_ENC_V1")
+        assert st == 200 and ebak_bytes.startswith(b"BDESK_ENC_V2"), "Expected BDESK_ENC_V2 AES-256-GCM vault header!"
 
         # Wrong passphrase MUST be rejected!
         st_bad, _ = admin.upload_multipart("/api/settings/decrypt-vault", v_res["filename"], ebak_bytes, {"passphrase": "WrongPassword"})
         assert st_bad == 400, "Encrypted vault must reject wrong passphrase!"
 
-        # Correct passphrase unlocks valid SQLite ZIP!
+        # Correct passphrase unlocks valid SQLite ZIP in memory (NO plaintext Decrypted_*.zip left in BACKUP_DIR!)
         st_ok, dec_res = admin.upload_multipart("/api/settings/decrypt-vault", v_res["filename"], ebak_bytes, {"passphrase": "MyOfficeSecret2026"})
         assert st_ok == 200 and dec_res["success"]
+        dec_fname = dec_res["decrypted_filename"]
+        assert not os.path.exists(os.path.join(app_cfg.BACKUP_DIR, dec_fname)), "Plaintext Decrypted_*.zip must NOT be left on disk in BACKUP_DIR!"
+        st_dl, dec_zip_bytes, _, _ = admin.request_bytes(f"/api/settings/backups/download?file={dec_fname}")
+        assert st_dl == 200 and dec_zip_bytes.startswith(b"PK"), "Unlocked ZIP download failed!"
 
         # Full Readable Master Databook (.xlsx) has all 5 tabs readable in Excel!
         st, full_book_bytes, _, _ = admin.request_bytes("/api/settings/export-full-databook")
@@ -302,7 +306,7 @@ def run_all_tests():
         wb_full = openpyxl.load_workbook(io.BytesIO(full_book_bytes))
         assert {"1_Clients", "2_Active_Ledger", "3_Voided_Log", "4_Companies_Banks_Depts", "5_Audit_Trail"}.issubset(set(wb_full.sheetnames))
         wb_full.close()
-        print("  [PASS] 6. SHA-256 Tamper Check, Encrypted .ebak Vault (Encrypt + Reject Wrong Key + Unlock), & 5-Tab Full Readable Master Databook verified.")
+        print("  [PASS] 6. SHA-256 Tamper Check, AES-256-GCM .ebak Vault (V2 Encrypt + Reject Wrong Key + Zero-Disk Unlock), & 5-Tab Full Databook verified.")
 
         # 7. Template Invoice Layout, Row 1 Split Merges, =Invoice!A1 Sync, & Strict Row 6 Import
         st, tpl_bytes, _, disp_hdr = admin.request_bytes("/api/excel/templates/department-billing")
@@ -588,8 +592,210 @@ def run_all_tests():
             shutil.rmtree(legacy_dir, ignore_errors=True)
         print("  [PASS] 12. 600k/120k PBKDF2, PIN-change session kill, Preset custom_columns, Inactive Aged Debtors, Safe Undo, & CASCADE->RESTRICT migration verified.")
 
+        # =====================================================================
+        # PHASE 2 REGRESSION TESTS: Security, Backups, Excel Bridge & Web Server
+        # =====================================================================
+        import hmac as _hmac
+        import secrets as _secrets
+        from security.auth import change_user_password
+        from excel_bridge.importer import apply_billing_sheet_diff, preview_billing_sheet_diff
+
+        # 13. Security Headers, No User Enumeration on /api/public/login-roster, & HTTP 413 on >25MB
+        req_pub = urllib.request.Request(base_url + "/api/public/login-roster")
+        with urllib.request.urlopen(req_pub, timeout=10) as resp_pub:
+            assert resp_pub.headers.get("X-Content-Type-Options") == "nosniff"
+            assert resp_pub.headers.get("X-Frame-Options") == "DENY"
+            assert resp_pub.headers.get("Referrer-Policy") == "same-origin"
+            pub_data = json.loads(resp_pub.read().decode("utf-8"))
+            assert "users" not in pub_data and "brand" in pub_data, f"Login roster must not enumerate users: {pub_data}"
+
+        req_big = urllib.request.Request(
+            base_url + "/api/login", data=b"{}",
+            headers={"Content-Type": "application/json", "Content-Length": str(30 * 1024 * 1024)},
+            method="POST"
+        )
+        # Verify MAX_POST_BYTES constant & handler check cleanly via socket
+        s_raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s_raw.sendall(b"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 30000000\r\nConnection: close\r\n\r\n")
+        resp_413 = s_raw.recv(4096)
+        s_raw.close()
+        assert b"413" in resp_413.splitlines()[0], f"Expected HTTP 413 for >25MB POST, got {resp_413[:80]}"
+
+        # 14. Permission bypasses closed:
+        #     - tx_edit_own=True, tx_delete=False MUST get 403 on /api/transactions/void
+        #     - AR-only user cannot pull AUD /api/ref-next, AUD template, or AUD transactions in /api/statements/preview
+        code, _ = admin.request_json("/api/users", "POST", {
+            "id": u1["id"], "username": "user1", "staff_id": "ID-001", "display_name": "AR Clerk",
+            "is_active": True, "is_admin": False, "allowed_services": "AR", "new_pin": "1231",
+            "permissions": {
+                "clients_view": True, "clients_add": False, "clients_edit": False, "clients_delete": False,
+                "clients_export": True, "clients_import": False, "clients_columns": False,
+                "tx_view": True, "tx_add": True, "tx_edit_own": True, "tx_edit_any": False,
+                "tx_delete": False, "tx_export": True, "tx_import": True,
+                "stmt_view": True, "stmt_export": True, "tpl_download": True,
+                "rep_view": False, "rep_export": False
+            }
+        })
+        assert code == 200
+        staff1_fresh = TestClient(base_url)
+        c_l, r_l = staff1_fresh.request_json("/api/login", "POST", {"username": "user1", "password": "1231"})
+        assert c_l == 200 and r_l["success"]
+
+        # Create own AR transaction, then try to void it with tx_edit_own=True & tx_delete=False -> MUST be 403!
+        c_own, own_tx = staff1_fresh.request_json("/api/billing", "POST", {
+            "client_code": "C-101", "tx_date": "2026-06-15", "firm_code": "CO1",
+            "service_code": "AR", "tx_type": "Invoice", "ref_no": "AR-20260677",
+            "particular": "OWN TX", "dr": 120.0, "cr": 0.0
+        })
+        assert c_own == 200
+        c_void, _ = staff1_fresh.request_json("/api/transactions/void", "POST", {"id": own_tx["id"]})
+        assert c_void == 403, f"tx_edit_own must NOT allow voiding when tx_delete=False! Got {c_void}"
+
+        # AR-only user blocked from AUD ref-next and AUD billing template
+        c_rn, _ = staff1_fresh.request_json("/api/ref-next?service=AUD&type=Invoice")
+        assert c_rn == 403, f"AR-only user should get 403 on AUD ref-next, got {c_rn}"
+        c_tpl, _ = staff1_fresh.request_json("/api/excel/templates/department-billing?service=AUD")
+        assert c_tpl == 403, f"AR-only user should get 403 on AUD template, got {c_tpl}"
+
+        # AR-only user's statement preview for C-101 MUST only include AR transactions (zero AUD/TAX leakage!)
+        c_sp, sp_data = staff1_fresh.request_json("/api/statements/preview?code=C-101&date=2026-12-31")
+        assert c_sp == 200 and sp_data["success"]
+        leaked_svcs = {t["service_code"] for t in sp_data["transactions"] if t["service_code"] != "AR"}
+        assert not leaked_svcs, f"AR-only user saw cross-department statement data: {leaked_svcs}"
+        print("  [PASS] 13-14. Security headers, no login enumeration, 413 cap, strict tx_delete voiding, & AR-only ref/template/statement isolation verified.")
+
+        # 15. Multipart binary preservation (files ending in \r\n\r\n are NOT truncated!)
+        raw_payload = b"BINARY_EXCEL_DATA_0123456789\r\n\r\n"
+        bnd = b"----BinaryBoundaryTest"
+        mp_body = (
+            b"--" + bnd + b"\r\n"
+            b'Content-Disposition: form-data; name="file"; filename="test.bin"\r\n'
+            b"Content-Type: application/octet-stream\r\n\r\n"
+            + raw_payload + b"\r\n--" + bnd + b"--\r\n"
+        )
+        _, mp_files = ws_mod._parse_multipart(mp_body, bnd)
+        assert mp_files["file"][1] == raw_payload, f"Multipart parser corrupted trailing CRLF bytes: {mp_files['file'][1]!r}"
+
+        # 16. Legacy BDESK_ENC_V1 vault read-only decryption fallback
+        v1_salt = _secrets.token_bytes(16)
+        v1_nonce = _secrets.token_bytes(16)
+        v1_km = hashlib.pbkdf2_hmac("sha256", b"LegacyPass1", v1_salt, 200000, dklen=64)
+        v1_plain = b"LEGACY_ZIP_CONTENT_OK"
+        v1_ct = bk_eng._stream_crypt_v1(v1_plain, v1_km[:32], v1_nonce)
+        v1_hdr = bk_eng.EBAK_MAGIC_V1 + v1_salt + v1_nonce
+        v1_tag = _hmac.new(v1_km[32:], v1_hdr + v1_ct, hashlib.sha256).digest()
+        assert bk_eng.decrypt_vault_bytes(v1_hdr + v1_tag + v1_ct, "LegacyPass1") == v1_plain
+        print("  [PASS] 15-16. Multipart trailing \\r\\n\\r\\n preservation & legacy BDESK_ENC_V1 decryption fallback verified.")
+
+        # 17. Invalid/negative Excel rows rejected without partial commits + can_add_client=False refusal
+        wb_bad = openpyxl.Workbook()
+        ws_b = wb_bad.active
+        ws_b.title = "Invoice"
+        ws_b.append(["Billing Template"])
+        ws_b.append(["Note"])
+        ws_b.append([])
+        ws_b.append(["No.", "Billing Firm", "Ref. No.", "Company Name", "Month", "Year", "Invoice Date", "Amount", "Statement Description", "Account / Bank", "Internal Remark"])
+        ws_b.append(["#", "CO1", "#SAMPLE", "#SAMPLE", "JAN", 2026, "2026-01-01", 100.0, "#SAMPLE", "CASH", ""])
+        ws_b.append([1, "CO1", "AR-20260901", "A&M GLOBAL HOLDINGS SDN BHD", "SEP", 2026, "2026-09-01", 250.00, "VALID ROW", "CASH", ""])
+        ws_b.append([2, "CO1", "AR-20260902", "A&M GLOBAL HOLDINGS SDN BHD", "SEP", 2026, "2026-09-02", -50.00, "NEGATIVE ROW", "CASH", ""])
+        ws_b.append([3, "CO1", "AR-20260903", "A&M GLOBAL HOLDINGS SDN BHD", "SEP", 2026, "BAD-DATE-XYZ", 100.00, "BAD DATE ROW", "CASH", ""])
+        buf_bad = io.BytesIO()
+        wb_bad.save(buf_bad)
+        wb_bad.close()
+
+        st_up, up_res = admin.upload_multipart("/api/excel/upload-billing-sheet", "bad_rows.xlsx", buf_bad.getvalue(), {"firm_code": "CO1", "service_code": "AR"})
+        assert st_up == 400 and not up_res["success"] and len(up_res.get("errors", [])) == 2, f"Expected atomic rejection of bad Excel rows: {st_up} {up_res}"
+        assert TransactionRepository.get_by_ref("AR-20260901") is None, "Partial commit leaked row 1 from invalid Excel file!"
+
+        # Direct ACID rollback test on apply_billing_sheet_diff (row 1 valid, row 2 bad firm -> row 1 must roll back!)
+        acid_rolled_back = False
+        try:
+            apply_billing_sheet_diff(
+                changes=[
+                    {"change_id": "a1", "action": "ADD", "record": {"client_code": "C-101", "company_name": "A&M GLOBAL HOLDINGS SDN BHD", "tx_date": "2026-09-05", "firm_code": "CO1", "service_code": "AR", "tx_type": "Invoice", "ref_no": "AR-ACID-OK1", "particular": "P1", "dr": 100.0, "cr": 0.0}},
+                    {"change_id": "a2", "action": "ADD", "record": {"client_code": "C-101", "company_name": "A&M GLOBAL HOLDINGS SDN BHD", "tx_date": "2026-09-06", "firm_code": "UNKNOWN_FIRM", "service_code": "AR", "tx_type": "Invoice", "ref_no": "AR-ACID-FAIL", "particular": "P2", "dr": 100.0, "cr": 0.0}},
+                ],
+                selected_ids=["a1", "a2"], filename="acid.xlsx", username="admin",
+                can_add=True, can_add_client=False
+            )
+        except ValueError:
+            acid_rolled_back = True
+        assert acid_rolled_back and TransactionRepository.get_by_ref("AR-ACID-OK1") is None, "ACID transaction failed to roll back row 1!"
+
+        # can_add_client=False refuses to auto-create missing client
+        res_no_cli = apply_billing_sheet_diff(
+            changes=[
+                {"change_id": "nc1", "action": "ADD", "record": {"client_code": "", "company_name": "UNREGISTERED GHOST CO", "tx_date": "2026-09-07", "firm_code": "CO1", "service_code": "AR", "tx_type": "Invoice", "ref_no": "AR-NOCLI-1", "particular": "TEST", "dr": 100.0, "cr": 0.0}}
+            ],
+            selected_ids=["nc1"], filename="nocli.xlsx", username="user1",
+            can_add=True, can_add_client=False
+        )
+        assert res_no_cli["added_count"] == 0 and ClientRepository.get_by_name("UNREGISTERED GHOST CO") is None, "Auto-created client despite can_add_client=False!"
+        print("  [PASS] 17. Invalid/negative Excel row rejection, single-transaction ACID rollback, & can_add_client=False guard verified.")
+
+        # 18. Formula injection neutralization (=CMD|...) in Excel exports + Combined Statement header & Net Balance reconciliation
+        ClientRepository.save_or_update(code="C-INJ", name="=CMD|' /C calc'!A0", attn="+SUM(A1:A2)", address="@HYPERLINK")
+        TransactionRepository.add_transaction(
+            client_code="C-INJ", tx_date="2026-06-01", firm_code="CO1",
+            service_code="AR", tx_type="Invoice", ref_no="AR-20260650",
+            particular="=1+1", dr=500.0, cr=0.0, remark="-EVIL()", created_by="admin"
+        )
+        TransactionRepository.add_transaction(
+            client_code="C-INJ", tx_date="2026-06-02", firm_code="CO2",
+            service_code="AUD", tx_type="Invoice", ref_no="AUD-20260050",
+            particular="AUDIT FEE", dr=300.0, cr=0.0, created_by="admin"
+        )
+        TransactionRepository.add_transaction(
+            client_code="C-INJ", tx_date="2026-06-03", firm_code="CO1",
+            service_code="AR", tx_type="Collection", ref_no="ARC-20260650",
+            particular="ADVANCE", dr=0.0, cr=700.0, created_by="admin"
+        )
+        st_cm_exp, cm_exp_bytes, _, _ = admin.request_bytes("/api/excel/export-client-master")
+        assert st_cm_exp == 200
+        wb_inj = openpyxl.load_workbook(io.BytesIO(cm_exp_bytes))
+        ws_inj = wb_inj["Client Master"]
+        inj_vals = [ws_inj.cell(r, 2).value for r in range(2, ws_inj.max_row + 1)]
+        assert "'=CMD|' /C calc'!A0" in inj_vals, f"Formula injection NOT neutralized in Client Master export: {inj_vals}"
+        wb_inj.close()
+
+        st_stmt_exp, stmt_exp_bytes, _, _ = admin.request_bytes("/api/statements/download?code=C-INJ&date=2026-06-30")
+        assert st_stmt_exp == 200
+        wb_st = openpyxl.load_workbook(io.BytesIO(stmt_exp_bytes))
+        ws_st = wb_st["STATEMENT"]
+        all_cells = [ws_st.cell(r, c).value for r in range(1, ws_st.max_row + 1) for c in range(1, 9)]
+        assert any(isinstance(v, str) and v.startswith("COMBINED STATEMENT") for v in all_cells), "Multi-firm statement missing combined header!"
+        assert "'=1+1" in all_cells, "Formula injection NOT neutralized in Statement export!"
+        assert "NET BALANCE" in all_cells and "Advance / On-Account Credit" in all_cells, "Aging box missing Advance Credit / NET BALANCE!"
+        # Net balance = 500 + 300 - 700 = 100.00 (CO2 open 300.00 minus CO1 advance credit 200.00)
+        nb_idx_row = next(r for r in range(1, ws_st.max_row + 1) if ws_st.cell(r, 7).value == "NET BALANCE")
+        assert float(ws_st.cell(nb_idx_row + 1, 7).value) == 100.00, f"Aging NET BALANCE did not reconcile: {ws_st.cell(nb_idx_row + 1, 7).value}"
+        wb_st.close()
+        print("  [PASS] 18. Excel formula injection neutralization (=CMD|...) & combined Statement Net Balance reconciliation verified.")
+
+        # 19. PIN change session revocation (preserves own session, kills other session) + Admin 8-char PIN enforcement
+        ok_short, msg_short = change_user_password("admin", "1234", current_password="8888", requesting_user={"username": "admin", "is_admin": True})
+        assert not ok_short and "8 characters" in msg_short, f"Admin PIN < 8 chars must be rejected: {ok_short} {msg_short}"
+
+        tok_u1_a = create_session("user1")
+        tok_u1_b = create_session("user1")
+        ok_ch, _ = change_user_password("user1", "5678", current_password="1231", requesting_user={"username": "user1", "is_admin": False, "token": tok_u1_a})
+        assert ok_ch
+        assert get_session_user(tok_u1_a) is not None, "Caller's own active session should remain valid after self PIN change"
+        assert get_session_user(tok_u1_b) is None, "Other active sessions MUST be revoked when PIN changes!"
+
+        # 20. Login rate limiting: 5 failed attempts trigger HTTP 429
+        rl_client = TestClient(base_url)
+        statuses = []
+        for _ in range(5):
+            st_rl, _ = rl_client.request_json("/api/login", "POST", {"username": "user2", "password": "wrong"})
+            statuses.append(st_rl)
+        assert statuses[:4] == [401, 401, 401, 401] and statuses[4] == 429, f"Expected 4x401 then 429 on 5th failed login, got {statuses}"
+        st_6th, _ = rl_client.request_json("/api/login", "POST", {"username": "user2", "password": "1232"})
+        assert st_6th == 429, f"Locked account must stay 429 during 5-minute lockout, got {st_6th}"
+        print("  [PASS] 19-20. Admin 8-char PIN rule, PIN-change session revocation, & 5-failure HTTP 429 login rate limit verified.")
+
         print("\n=================================================================")
-        print("  ALL BILLING DESK E2E & PHASE 1 REGRESSION SUITES PASSED (100%)!")
+        print("  ALL BILLING DESK E2E, PHASE 1 & PHASE 2 SUITES PASSED (100%)!")
         print("=================================================================")
     finally:
         httpd.shutdown()

@@ -8,6 +8,7 @@ Features:
   - Clean human filename: `Template Invoice.xlsx` (and `Template Invoice - <DEPT>.xlsx` for department-specific workbooks).
 """
 import os
+import secrets
 import zipfile
 import datetime
 from typing import Optional, List, Dict, Any
@@ -19,10 +20,27 @@ from openpyxl.workbook.defined_name import DefinedName
 from openpyxl.formatting.rule import FormulaRule
 
 from config.app_config import TEMPLATES_STORAGE_DIR
-from config.master_settings import DEFAULT_SERVICES, DEFAULT_BANKS, DEFAULT_COMPANIES
+from config.master_settings import DEFAULT_SERVICES, DEFAULT_BANKS, DEFAULT_COMPANIES, ClockGuardian
 from database.repository import (
     ClientRepository, ClientCustomColumnRepository, CompanyRepository, BankRepository, DepartmentRepository
 )
+
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_excel_val(val: Any) -> Any:
+    if isinstance(val, str) and val and val[0] in _FORMULA_PREFIXES:
+        return "'" + val
+    return val
+
+
+def _template_out_path(filename: str, unique_temp: bool = False) -> str:
+    os.makedirs(TEMPLATES_STORAGE_DIR, exist_ok=True)
+    if not unique_temp:
+        return os.path.join(TEMPLATES_STORAGE_DIR, filename)
+    stem, ext = os.path.splitext(filename)
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    return os.path.join(TEMPLATES_STORAGE_DIR, f"_tmp_{stem}_{ts}_{secrets.token_hex(4)}{ext}")
 
 F_NAME = "Segoe UI"
 
@@ -103,7 +121,7 @@ def _default_bank_for_firm(firm_code: str) -> str:
     return banks[0]["label"] if banks else "CASH"
 
 
-def generate_client_master_template() -> str:
+def generate_client_master_template(unique_temp: bool = False) -> str:
     """Generates Template Client Master.xlsx (Row 1 Header, Row 2 Sample Guide, Fill from Row 3)."""
     wb = openpyxl.Workbook()
     ws = wb.active
@@ -113,7 +131,7 @@ def generate_client_master_template() -> str:
     base_headers = ["Client Code", "Company Name", "CO. NO. (NEW)", "Attn", "Address", "Phone", "Email"]
     base_widths  = [14, 38, 24, 18, 46, 16, 26]
 
-    headers = base_headers + [c["col_label"] for c in custom_cols]
+    headers = base_headers + [_safe_excel_val(c["col_label"]) for c in custom_cols]
     widths  = base_widths + [20 for _ in custom_cols]
     ws.row_dimensions[1].height = 22.0
 
@@ -133,7 +151,7 @@ def generate_client_master_template() -> str:
         "Lot 1, Jalan Ampang, 50450 Kuala Lumpur",
         "012-3456789",
         "tan@sample.com"
-    ] + [c.get("placeholder") or "" for c in custom_cols]
+    ] + [_safe_excel_val(c.get("placeholder") or "") for c in custom_cols]
 
     ws.row_dimensions[2].height = 18.0
     for col_idx, val in enumerate(sample_guide_row, start=1):
@@ -162,13 +180,13 @@ def generate_client_master_template() -> str:
     for row_idx, r_data in enumerate(_get_live_banks_rows(), start=2):
         ws_b.row_dimensions[row_idx].height = 18.0
         for col_idx, val in enumerate(r_data, start=1):
-            c = ws_b.cell(row=row_idx, column=col_idx, value=val)
+            c = ws_b.cell(row=row_idx, column=col_idx, value=_safe_excel_val(val))
             c.font   = SAMPLE_FONT
             c.border = CELL_BORDER
             if col_idx in (1, 3):
                 c.alignment = Alignment(horizontal="center")
 
-    out_path = os.path.join(TEMPLATES_STORAGE_DIR, "Template Client Master.xlsx")
+    out_path = _template_out_path("Template Client Master.xlsx", unique_temp=unique_temp)
     wb.save(out_path)
     wb.close()
     return out_path
@@ -240,7 +258,7 @@ def _build_billing_sheet(ws, sheet_name: str, service_code: str, service_name: s
         ws.column_dimensions[get_column_letter(col_idx)].width = w
 
     # Row 5: Sample Guide Row
-    yr = datetime.date.today().year
+    yr = ClockGuardian.get_effective_year()
     base_desc = default_particular.upper() if default_particular else f"PROFESSIONAL SERVICES FEE {yr}"
 
     if "CREDIT" in sheet_type:
@@ -277,11 +295,11 @@ def _add_lists_sheet_and_validation(wb, sheets_to_validate: List[openpyxl.worksh
     ws_l = wb.create_sheet(title="_Lists")
     ws_l.sheet_state = "hidden"
     for r_i, c_name in enumerate(clients, start=1):
-        ws_l.cell(row=r_i, column=1, value=c_name)
+        ws_l.cell(row=r_i, column=1, value=_safe_excel_val(c_name))
     for r_i, f in enumerate(firms, start=1):
-        ws_l.cell(row=r_i, column=2, value=f)
+        ws_l.cell(row=r_i, column=2, value=_safe_excel_val(f))
     for r_i, b in enumerate(banks, start=1):
-        ws_l.cell(row=r_i, column=3, value=b)
+        ws_l.cell(row=r_i, column=3, value=_safe_excel_val(b))
 
     wb.defined_names["ClientList"] = DefinedName("ClientList", attr_text=f"_Lists!$A$1:$A${max(1, len(clients))}")
     wb.defined_names["FirmList"]   = DefinedName("FirmList",   attr_text=f"_Lists!$B$1:$B${max(1, len(firms))}")
@@ -302,7 +320,7 @@ def _add_lists_sheet_and_validation(wb, sheets_to_validate: List[openpyxl.worksh
         dv_bank.add("J6:J5000")
 
 
-def generate_service_billing_template(service_code: str = "AR") -> str:
+def generate_service_billing_template(service_code: str = "AR", unique_temp: bool = False) -> str:
     all_services = _get_all_services_dict()
     svc_code = service_code.strip().upper()
     svc = all_services.get(svc_code) or all_services[next(iter(all_services.keys()), "AR")]
@@ -331,13 +349,13 @@ def generate_service_billing_template(service_code: str = "AR") -> str:
         sheets_created.append(ws)
 
     _add_lists_sheet_and_validation(wb, sheets_created)
-    out_path = os.path.join(TEMPLATES_STORAGE_DIR, f"Template Invoice - {svc_code}.xlsx")
+    out_path = _template_out_path(f"Template Invoice - {svc_code}.xlsx", unique_temp=unique_temp)
     wb.save(out_path)
     wb.close()
     return out_path
 
 
-def generate_standard_billing_template() -> str:
+def generate_standard_billing_template(unique_temp: bool = False) -> str:
     """Generates 'Template Invoice.xlsx' with A1='Billing Template' on Invoice and '=Invoice!A1' on Credit Note & Collection."""
     wb = openpyxl.Workbook()
     sheets_created = []
@@ -360,17 +378,17 @@ def generate_standard_billing_template() -> str:
         sheets_created.append(ws)
 
     _add_lists_sheet_and_validation(wb, sheets_created)
-    out_path = os.path.join(TEMPLATES_STORAGE_DIR, "Template Invoice.xlsx")
+    out_path = _template_out_path("Template Invoice.xlsx", unique_temp=unique_temp)
     wb.save(out_path)
     wb.close()
     return out_path
 
 
-def generate_department_billing_template(service_code: Optional[str] = None) -> str:
+def generate_department_billing_template(service_code: Optional[str] = None, unique_temp: bool = False) -> str:
     if not service_code or service_code.strip() == "" or service_code.strip().upper() == "STANDARD":
-        return generate_standard_billing_template()
+        return generate_standard_billing_template(unique_temp=unique_temp)
     if service_code.strip().upper() != "ALL":
-        return generate_service_billing_template(service_code)
+        return generate_service_billing_template(service_code, unique_temp=unique_temp)
 
     all_services = _get_all_services_dict()
     wb = openpyxl.Workbook()
@@ -399,103 +417,119 @@ def generate_department_billing_template(service_code: Optional[str] = None) -> 
             sheets_created.append(ws)
 
     _add_lists_sheet_and_validation(wb, sheets_created)
-    out_path = os.path.join(TEMPLATES_STORAGE_DIR, "Template Invoice - All Departments.xlsx")
+    out_path = _template_out_path("Template Invoice - All Departments.xlsx", unique_temp=unique_temp)
     wb.save(out_path)
     wb.close()
     return out_path
 
 
-def generate_all_templates_zip(allowed_services: Optional[List[str]] = None) -> str:
-    paths = [generate_client_master_template(), generate_standard_billing_template()]
+def generate_all_templates_zip(allowed_services: Optional[List[str]] = None, unique_temp: bool = False) -> str:
+    temp_items: List[tuple[str, str]] = [
+        ("Template Client Master.xlsx", generate_client_master_template(unique_temp=True)),
+        ("Template Invoice.xlsx", generate_standard_billing_template(unique_temp=True)),
+    ]
     for code in _get_all_services_dict():
         if allowed_services is None or "ALL" in allowed_services or code in allowed_services:
-            paths.append(generate_service_billing_template(code))
+            temp_items.append((f"Template Invoice - {code}.xlsx", generate_service_billing_template(code, unique_temp=True)))
     if allowed_services is None or "ALL" in allowed_services:
-        paths.append(generate_department_billing_template("ALL"))
+        temp_items.append(("Template Invoice - All Departments.xlsx", generate_department_billing_template("ALL", unique_temp=True)))
 
-    zip_path = os.path.join(TEMPLATES_STORAGE_DIR, "Template Invoice Pack.zip")
-    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in paths:
-            if os.path.exists(p):
-                zf.write(p, arcname=os.path.basename(p))
+    zip_path = _template_out_path("Template Invoice Pack.zip", unique_temp=unique_temp)
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for arc_name, p in temp_items:
+                if os.path.exists(p):
+                    zf.write(p, arcname=arc_name)
+    finally:
+        for _, p in temp_items:
+            try: os.remove(p)
+            except Exception: pass
     return zip_path
 
 
-def generate_sample_training_client_master() -> str:
-    path = generate_client_master_template()
-    wb = openpyxl.load_workbook(path)
-    ws = wb["Client Master"]
-    custom_cols = ClientCustomColumnRepository.get_all(include_inactive=False)
+def generate_sample_training_client_master(unique_temp: bool = False) -> str:
+    path = generate_client_master_template(unique_temp=True)
+    try:
+        wb = openpyxl.load_workbook(path)
+        ws = wb["Client Master"]
+        custom_cols = ClientCustomColumnRepository.get_all(include_inactive=False)
 
-    sample_rows = [
-        ("C-101", "A&M GLOBAL HOLDINGS SDN BHD", "202301000111", "Mr. Adam", "Lot 1, Jalan Ampang, 50450 Kuala Lumpur", "012-1000111", "adam@amglobal-demo.com"),
-        ("C-102", "BRIGHT VISION TRADING SDN BHD", "202201000222", "Ms. Brenda", "Suite 2-3, Menara Centara, 50100 Kuala Lumpur", "012-2000222", "brenda@brightvision-demo.com"),
-        ("C-103", "CYBERTECH SOLUTIONS (M) SDN BHD", "202101000333", "Mr. Charlie", "Wisma Selangor Dredging, 55000 Kuala Lumpur", "012-3000333", "charlie@cybertech-demo.com"),
-        ("C-104", "DYNAMIC ENTERPRISE", "202401000444", "Ms. Diana", "Plaza Damas, Seri Hartamas, 50480 Kuala Lumpur", "012-4000444", "diana@dynamic-demo.com"),
-        ("C-105", "EAGLE WING LOGISTICS SDN BHD", "202001000555", "Mr. Edmund", "Subang Business Centre, 47610 Subang Jaya", "012-5000555", "edmund@eaglewing-demo.com"),
-    ]
-    for idx, rdata in enumerate(sample_rows, start=3):
-        ws.row_dimensions[idx].height = 18.0
-        ext_vals = list(rdata) + [("31 Dec" if "fye" in cc["col_key"] else "Staff PIC") for cc in custom_cols]
-        for c_i, val in enumerate(ext_vals, start=1):
-            c = ws.cell(row=idx, column=c_i, value=val)
-            c.font = SAMPLE_FONT
-            c.border = CELL_BORDER
-            if c_i == 1:
-                c.alignment = Alignment(horizontal="center")
+        sample_rows = [
+            ("C-101", "A&M GLOBAL HOLDINGS SDN BHD", "202301000111", "Mr. Adam", "Lot 1, Jalan Ampang, 50450 Kuala Lumpur", "012-1000111", "adam@amglobal-demo.com"),
+            ("C-102", "BRIGHT VISION TRADING SDN BHD", "202201000222", "Ms. Brenda", "Suite 2-3, Menara Centara, 50100 Kuala Lumpur", "012-2000222", "brenda@brightvision-demo.com"),
+            ("C-103", "CYBERTECH SOLUTIONS (M) SDN BHD", "202101000333", "Mr. Charlie", "Wisma Selangor Dredging, 55000 Kuala Lumpur", "012-3000333", "charlie@cybertech-demo.com"),
+            ("C-104", "DYNAMIC ENTERPRISE", "202401000444", "Ms. Diana", "Plaza Damas, Seri Hartamas, 50480 Kuala Lumpur", "012-4000444", "diana@dynamic-demo.com"),
+            ("C-105", "EAGLE WING LOGISTICS SDN BHD", "202001000555", "Mr. Edmund", "Subang Business Centre, 47610 Subang Jaya", "012-5000555", "edmund@eaglewing-demo.com"),
+        ]
+        for idx, rdata in enumerate(sample_rows, start=3):
+            ws.row_dimensions[idx].height = 18.0
+            ext_vals = list(rdata) + [("31 Dec" if "fye" in cc["col_key"] else "Staff PIC") for cc in custom_cols]
+            for c_i, val in enumerate(ext_vals, start=1):
+                c = ws.cell(row=idx, column=c_i, value=val)
+                c.font = SAMPLE_FONT
+                c.border = CELL_BORDER
+                if c_i == 1:
+                    c.alignment = Alignment(horizontal="center")
 
-    out_path = os.path.join(TEMPLATES_STORAGE_DIR, "Sample Client Master.xlsx")
-    wb.save(out_path)
-    wb.close()
-    return out_path
+        out_path = _template_out_path("Sample Client Master.xlsx", unique_temp=unique_temp)
+        wb.save(out_path)
+        wb.close()
+        return out_path
+    finally:
+        try: os.remove(path)
+        except Exception: pass
 
 
-def generate_sample_training_billing_sheet() -> str:
-    base_path = generate_service_billing_template("AR")
-    wb = openpyxl.load_workbook(base_path)
-    yr = datetime.date.today().year
-    bank_lbl = _default_bank_for_firm("CO1")
+def generate_sample_training_billing_sheet(unique_temp: bool = False) -> str:
+    base_path = generate_service_billing_template("AR", unique_temp=True)
+    try:
+        wb = openpyxl.load_workbook(base_path)
+        yr = ClockGuardian.get_effective_year()
+        bank_lbl = _default_bank_for_firm("CO1")
 
-    # Data rows start cleanly at Row 6!
-    ws_inv = wb["Invoice"]
-    inv_samples = [
-        (1, "CO1", f"AR-{yr}0101", "A&M GLOBAL HOLDINGS SDN BHD", "JAN", yr, datetime.date(yr, 1, 10), 500.00, f"SEC RET FEE JAN-DEC {yr}", bank_lbl, "Sample Invoice 1"),
-        (2, "CO1", f"AR-{yr}0102", "A&M GLOBAL HOLDINGS SDN BHD", "JAN", yr, datetime.date(yr, 1, 20), 345.00, f"ANNUAL RETURN {yr}", bank_lbl, "Sample Invoice 2"),
-        (3, "CO1", f"AR-{yr}0201", "BRIGHT VISION TRADING SDN BHD", "FEB", yr, datetime.date(yr, 2, 12), 950.00, f"SEC RET FEE JAN-DEC {yr}", bank_lbl, "Sample Invoice 3"),
-    ]
-    for offset, row_vals in enumerate(inv_samples):
-        r = 6 + offset
-        ws_inv.row_dimensions[r].height = 18.0
-        for c_i, val in enumerate(row_vals, start=1):
-            c = ws_inv.cell(row=r, column=c_i, value=val)
-            c.font = SAMPLE_FONT
-            c.border = CELL_BORDER
-            if c_i == 3:
-                c.fill = REF_FILL
-            elif c_i == 7:
-                c.number_format = "dd/mm/yyyy"
-                c.alignment = Alignment(horizontal="center")
-            elif c_i == 8:
-                c.number_format = NUM_FMT
-                c.alignment = Alignment(horizontal="right")
+        # Data rows start cleanly at Row 6!
+        ws_inv = wb["Invoice"]
+        inv_samples = [
+            (1, "CO1", f"AR-{yr}0101", "A&M GLOBAL HOLDINGS SDN BHD", "JAN", yr, datetime.date(yr, 1, 10), 500.00, f"SEC RET FEE JAN-DEC {yr}", bank_lbl, "Sample Invoice 1"),
+            (2, "CO1", f"AR-{yr}0102", "A&M GLOBAL HOLDINGS SDN BHD", "JAN", yr, datetime.date(yr, 1, 20), 345.00, f"ANNUAL RETURN {yr}", bank_lbl, "Sample Invoice 2"),
+            (3, "CO1", f"AR-{yr}0201", "BRIGHT VISION TRADING SDN BHD", "FEB", yr, datetime.date(yr, 2, 12), 950.00, f"SEC RET FEE JAN-DEC {yr}", bank_lbl, "Sample Invoice 3"),
+        ]
+        for offset, row_vals in enumerate(inv_samples):
+            r = 6 + offset
+            ws_inv.row_dimensions[r].height = 18.0
+            for c_i, val in enumerate(row_vals, start=1):
+                c = ws_inv.cell(row=r, column=c_i, value=val)
+                c.font = SAMPLE_FONT
+                c.border = CELL_BORDER
+                if c_i == 3:
+                    c.fill = REF_FILL
+                elif c_i == 7:
+                    c.number_format = "dd/mm/yyyy"
+                    c.alignment = Alignment(horizontal="center")
+                elif c_i == 8:
+                    c.number_format = NUM_FMT
+                    c.alignment = Alignment(horizontal="right")
 
-    ws_cn = wb["Credit Note"]
-    for c_i, val in enumerate((1, "CO1", f"ARCN-{yr}0201", "A&M GLOBAL HOLDINGS SDN BHD", "FEB", yr, datetime.date(yr, 2, 20), 150.00, f"DISCOUNT FOR AR-{yr}0102", bank_lbl, "Approved rebate"), start=1):
-        c = ws_cn.cell(row=6, column=c_i, value=val)
-        c.font = SAMPLE_FONT; c.border = CELL_BORDER
-        if c_i == 3: c.fill = REF_FILL
-        elif c_i == 7: c.number_format = "dd/mm/yyyy"
-        elif c_i == 8: c.number_format = NUM_FMT
+        ws_cn = wb["Credit Note"]
+        for c_i, val in enumerate((1, "CO1", f"ARCN-{yr}0201", "A&M GLOBAL HOLDINGS SDN BHD", "FEB", yr, datetime.date(yr, 2, 20), 150.00, f"DISCOUNT FOR AR-{yr}0102", bank_lbl, "Approved rebate"), start=1):
+            c = ws_cn.cell(row=6, column=c_i, value=val)
+            c.font = SAMPLE_FONT; c.border = CELL_BORDER
+            if c_i == 3: c.fill = REF_FILL
+            elif c_i == 7: c.number_format = "dd/mm/yyyy"
+            elif c_i == 8: c.number_format = NUM_FMT
 
-    ws_col = wb["Collection"]
-    for c_i, val in enumerate((1, "CO1", f"ARC-{yr}0201", "A&M GLOBAL HOLDINGS SDN BHD", "FEB", yr, datetime.date(yr, 2, 25), 500.00, f"PAYMENT FOR AR-{yr}0101", bank_lbl, "IBG Transfer"), start=1):
-        c = ws_col.cell(row=6, column=c_i, value=val)
-        c.font = SAMPLE_FONT; c.border = CELL_BORDER
-        if c_i == 3: c.fill = REF_FILL
-        elif c_i == 7: c.number_format = "dd/mm/yyyy"
-        elif c_i == 8: c.number_format = NUM_FMT
+        ws_col = wb["Collection"]
+        for c_i, val in enumerate((1, "CO1", f"ARC-{yr}0201", "A&M GLOBAL HOLDINGS SDN BHD", "FEB", yr, datetime.date(yr, 2, 25), 500.00, f"PAYMENT FOR AR-{yr}0101", bank_lbl, "IBG Transfer"), start=1):
+            c = ws_col.cell(row=6, column=c_i, value=val)
+            c.font = SAMPLE_FONT; c.border = CELL_BORDER
+            if c_i == 3: c.fill = REF_FILL
+            elif c_i == 7: c.number_format = "dd/mm/yyyy"
+            elif c_i == 8: c.number_format = NUM_FMT
 
-    out_path = os.path.join(TEMPLATES_STORAGE_DIR, "Sample Template Invoice.xlsx")
-    wb.save(out_path)
-    wb.close()
-    return out_path
+        out_path = _template_out_path("Sample Template Invoice.xlsx", unique_temp=unique_temp)
+        wb.save(out_path)
+        wb.close()
+        return out_path
+    finally:
+        try: os.remove(base_path)
+        except Exception: pass

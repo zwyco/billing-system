@@ -15,12 +15,13 @@ if getattr(sys, "frozen", False):
     BASE_DIR = EXE_DIR
     STATIC_DIR = os.path.join(BUNDLE_DIR, "web", "static")
     TEMPLATES_DIR = os.path.join(BUNDLE_DIR, "web", "templates")
+    _bundle_docs = os.path.join(BUNDLE_DIR, "docs")
+    DOCS_DIR = _bundle_docs if os.path.isdir(_bundle_docs) else os.path.join(BASE_DIR, "docs")
 else:
     BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     STATIC_DIR = os.path.join(BASE_DIR, "web", "static")
     TEMPLATES_DIR = os.path.join(BASE_DIR, "web", "templates")
-
-DOCS_DIR = os.path.join(BASE_DIR, "docs")
+    DOCS_DIR = os.path.join(BASE_DIR, "docs")
 
 # Network and storage configuration file
 CONFIG_JSON_PATH = os.path.join(BASE_DIR, "server_config.json")
@@ -71,6 +72,7 @@ for d in (DATA_DIR, BACKUP_DIR, EXCEL_EXPORTS_DIR, UPLOADS_DIR, TEMPLATES_STORAG
 def save_server_config(port: Optional[int] = None, custom_data_dir: Optional[str] = None) -> Dict[str, Any]:
     """Saves port and/or custom central server data folder into server_config.json."""
     cfg = load_raw_server_config()
+    warning = ""
     if port is not None:
         p = int(port)
         if p < 1024 or p > 65535:
@@ -79,15 +81,24 @@ def save_server_config(port: Optional[int] = None, custom_data_dir: Optional[str
     if custom_data_dir is not None:
         clean_dir = custom_data_dir.strip()
         if clean_dir:
-            os.makedirs(clean_dir, exist_ok=True)
-            cfg["custom_data_dir"] = os.path.abspath(clean_dir)
+            abs_dir = os.path.abspath(clean_dir)
+            os.makedirs(abs_dir, exist_ok=True)
+            cfg["custom_data_dir"] = abs_dir
+            if not os.path.exists(os.path.join(abs_dir, "billing_master.db")):
+                warning = (
+                    f"Target folder '{abs_dir}' does not currently contain 'billing_master.db'. "
+                    "Copy your existing database file there before restarting, or a fresh database will be created."
+                )
         else:
             cfg["custom_data_dir"] = ""
     cfg.setdefault("host", "0.0.0.0")
     cfg["note"] = "Restart server after changing port or custom_data_dir. Leave custom_data_dir empty to use billing_server/data."
     with open(CONFIG_JSON_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
-    return cfg
+    out = dict(cfg)
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 def get_lan_ip() -> str:
@@ -114,7 +125,10 @@ def get_lan_ip() -> str:
 def get_storage_diagnostics() -> dict:
     """Returns detailed diagnostics about where files and databases are stored."""
     db_size = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
-    backup_files = [f for f in os.listdir(BACKUP_DIR) if f.endswith(".zip")] if os.path.exists(BACKUP_DIR) else []
+    backup_files = [
+        f for f in os.listdir(BACKUP_DIR)
+        if f.startswith("Billing_") and (f.endswith(".zip") or f.endswith(".ebak"))
+    ] if os.path.exists(BACKUP_DIR) else []
     last_backup = sorted(backup_files, reverse=True)[0] if backup_files else None
     cfg = load_raw_server_config()
 
