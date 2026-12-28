@@ -21,6 +21,7 @@ def build():
         ("PyInstaller", "pyinstaller"),
         ("openpyxl", "openpyxl>=3.1.0"),
         ("cryptography", "cryptography>=42.0.0"),
+        ("defusedxml", "defusedxml>=0.7.1"),
     ):
         try:
             __import__(mod_name)
@@ -43,6 +44,7 @@ def build():
         "--add-data", web_data,
         "--add-data", docs_data,
         "--hidden-import", "openpyxl",
+        "--hidden-import", "defusedxml",
         "--hidden-import", "sqlite3",
         "--collect-all", "cryptography",
         "--hidden-import", "cryptography",

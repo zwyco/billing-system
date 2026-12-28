@@ -259,6 +259,8 @@ def _user_scoped_services(user: Dict[str, Any]) -> Optional[List[str]]:
 
 
 class BillingRequestHandler(http.server.BaseHTTPRequestHandler):
+    timeout = 30  # Prevent hung worker threads if a LAN/Wi-Fi client drops mid-upload
+
     def log_message(self, format, *args):
         sys.stderr.write(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] {args[0]} {args[1]}\n")
 

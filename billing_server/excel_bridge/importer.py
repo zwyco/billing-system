@@ -625,6 +625,16 @@ def preview_billing_sheet_diff(file_path: str, firm_code: str = "CO1", service_c
                 if fv and len(fv) <= 8:
                     row_firm = fv.upper()
 
+            if row_svc not in dept_to_firm:
+                err_msg = f"Row {r} ({ref_val or comp_name}): Unknown department/service code '{row_svc}'."
+                row_errors.append(err_msg)
+                continue
+            expected_firm = dept_to_firm[row_svc]
+            if expected_firm and row_firm != expected_firm:
+                err_msg = f"Row {r} ({ref_val or comp_name}): Firm '{row_firm}' does not match department '{row_svc}' (configured under firm '{expected_firm}')."
+                row_errors.append(err_msg)
+                continue
+
             raw_date = ws.cell(row=r, column=col_date).value if col_date else None
             tx_date = _parse_excel_date(raw_date)
             if tx_date is None and raw_date is None and col_mo and col_yr:

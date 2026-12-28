@@ -596,7 +596,7 @@ def export_full_readable_databook_excel() -> str:
             ws.column_dimensions[get_column_letter(c_i)].width = w
         for r_i, r_vals in enumerate(rows_data, start=2):
             for c_i, v in enumerate(r_vals, start=1):
-                ws.cell(row=r_i, column=c_i, value=_safe_excel_val(v))
+                _set_safe_cell(ws, r_i, c_i, v)
 
     # 1. Clients (all rows, no limit)
     ws1 = wb.active; ws1.title = "1_Clients"

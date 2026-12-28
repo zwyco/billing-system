@@ -968,6 +968,38 @@ def run_all_tests():
         st_ph_diff, ph_diff = admin.upload_multipart("/api/excel/preview-client-master", "roundtrip_phone.xlsx", ph_xlsx)
         assert st_ph_diff == 200 and all(c["key"] != "C-MYPHONE" for c in ph_diff["changes"]), f"Phone caused fake EDIT on round-trip: {ph_diff['changes']}"
 
+        # 23. v4 Polish Regression Tests:
+        #     - Step 1 Billing preview catches Firm/Dept mismatch immediately (CO2 on AR row)
+        #     - Full Readable Databook preserves +6012-3456789 with quotePrefix=True
+        #     - BillingRequestHandler.timeout == 30 & ledger.html #txm-bank is a <select>
+        wb_mm = openpyxl.Workbook()
+        ws_mm = wb_mm.active
+        ws_mm.title = "Invoice"
+        ws_mm.append(["Billing Template"])
+        ws_mm.append(["Note"])
+        ws_mm.append([])
+        ws_mm.append(["No.", "Billing Firm", "Ref. No.", "Company Name", "Month", "Year", "Invoice Date", "Amount", "Statement Description", "Account / Bank", "Internal Remark"])
+        ws_mm.append(["#", "CO1", "#SAMPLE", "#SAMPLE", "JAN", 2026, "2026-01-01", 100.0, "#SAMPLE", "CASH", ""])
+        ws_mm.append([1, "CO2", "AR-20260655", "A&M GLOBAL HOLDINGS SDN BHD", "JUN", 2026, "2026-06-22", 150.0, "WRONG FIRM FOR AR", "CASH", ""])
+        buf_mm = io.BytesIO()
+        wb_mm.save(buf_mm)
+        wb_mm.close()
+        st_mm, mm_prev = admin.upload_multipart("/api/excel/preview-billing-sheet", "firm_mismatch.xlsx", buf_mm.getvalue(), {"service_code": "AR"})
+        assert st_mm == 200 and len(mm_prev.get("errors", [])) == 1 and "does not match department 'AR'" in mm_prev["errors"][0], f"Firm/Dept mismatch not flagged at Step 1: {mm_prev}"
+
+        st_fb2, fb2_bytes, _, _ = admin.request_bytes("/api/settings/export-full-databook")
+        assert st_fb2 == 200
+        wb_fb2 = openpyxl.load_workbook(io.BytesIO(fb2_bytes))
+        ws_fb_cli = wb_fb2["1_Clients"]
+        fb_ph_row = next(r for r in range(2, ws_fb_cli.max_row + 1) if ws_fb_cli.cell(r, 1).value == "C-MYPHONE")
+        assert ws_fb_cli.cell(fb_ph_row, 6).value == "+6012-3456789" and ws_fb_cli.cell(fb_ph_row, 6).quotePrefix is True
+        wb_fb2.close()
+
+        assert ws_mod.BillingRequestHandler.timeout == 30
+        st_led_html, led_html, _, _ = admin.request_bytes("/ledger")
+        assert st_led_html == 200 and b'<select id="txm-bank">' in led_html
+        print("  [PASS] 23. v4 polish (Step 1 Firm/Dept mismatch error, Databook +60 quotePrefix, HTTP 30s timeout, ledger bank dropdown) verified.")
+
         # Per-IP login rate limit across multiple usernames triggers HTTP 429
         ip_spray = TestClient(base_url)
         hit_429 = False

@@ -133,7 +133,12 @@
                 </div>
                 <div class="form-group"><label>Ref No:</label><input type="text" id="txm-ref" required></div>
                 <div class="form-group"><label>Amount (RM):</label><input type="number" step="0.01" min="0.01" id="txm-amount" required></div>
-                <div class="form-group"><label>Bank / Account:</label><input type="text" id="txm-bank"></div>
+                <div class="form-group">
+                    <label>Bank / Account:</label>
+                    <select id="txm-bank">
+                        <option value="">-- None / N/A --</option>
+                    </select>
+                </div>
                 <div class="form-group" style="grid-column: span 2;"><label>Particular:</label><input type="text" id="txm-particular"></div>
                 <div class="form-group" style="grid-column: span 2;"><label>Internal Remark:</label><input type="text" id="txm-remark"></div>
             </div>
@@ -150,10 +155,11 @@
     <script>
         let LEDGER_DEPT_FIRMS = {};
         document.addEventListener("userReady", async () => {
-            const [dRes, cRes, clRes] = await Promise.all([
+            const [dRes, cRes, clRes, bRes] = await Promise.all([
                 apiRequest("/api/departments?scoped=1"),
                 apiRequest("/api/companies"),
-                apiRequest("/api/clients?limit=5000")
+                apiRequest("/api/clients?limit=5000"),
+                apiRequest("/api/banks")
             ]);
             if (dRes && dRes.departments) {
                 const sSel = document.getElementById("ledger-service");
@@ -186,6 +192,14 @@
                     const mo = document.createElement("option");
                     mo.value = cl.client_code; mo.text = `${cl.client_code} — ${cl.company_name}`;
                     mCliSel.appendChild(mo);
+                });
+            }
+            if (bRes && bRes.banks) {
+                const mBankSel = document.getElementById("txm-bank");
+                bRes.banks.forEach(b => {
+                    const mo = document.createElement("option");
+                    mo.value = b.label; mo.text = `${b.label} (${b.bank_name})`;
+                    mBankSel.appendChild(mo);
                 });
             }
             loadLedger(true);
@@ -222,7 +236,11 @@
             document.getElementById("txm-type").value = r.tx_type;
             document.getElementById("txm-ref").value = r.ref_no;
             document.getElementById("txm-amount").value = r.tx_type === "Invoice" ? r.dr : r.cr;
-            document.getElementById("txm-bank").value = r.bank_account || "";
+            if (r.bank_account) {
+                ensureSelectValue("txm-bank", r.bank_account);
+            } else {
+                document.getElementById("txm-bank").value = "";
+            }
             document.getElementById("txm-particular").value = r.particular || "";
             document.getElementById("txm-remark").value = r.remark || "";
             document.getElementById("tx-edit-modal").style.display = "flex";
